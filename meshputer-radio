@@ -302,7 +302,10 @@ def install(argv):
     _run(pip + ['install', '--retries', '10', '--timeout', '60', '-q'] + PIP_PACKAGES)
     # LoRaRF pulls in RPi.GPIO, which shadows the rpi-lgpio shim from apt (the Pi 5 style GPIO API)
     subprocess.run(pip + ['uninstall', '-y', '-q', 'RPi.GPIO'], capture_output=True)
-    check_cmd = [VENV_PY, '-c', 'import RPi.GPIO as G, LoRaRF, meshcore; print(G.__file__)']
+    # the rpi-lgpio shim must provide RPi.GPIO: the classic RPi.GPIO (also an apt package on Kali) imports fine,
+    # but cannot do the edge detection that LoRaRF needs for a transmission
+    check_cmd = [VENV_PY, '-c', 'import lgpio, importlib.metadata as m; m.version("rpi-lgpio"); '
+                 'import RPi.GPIO as G, LoRaRF, meshcore; print(G.__file__)']
     check = subprocess.run(check_cmd, capture_output=True, text=True)
     if check.returncode != 0 and not lgpio_apt:
         print('  no apt package for lgpio on this system: building it from source (a few minutes)')
