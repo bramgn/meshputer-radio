@@ -38,7 +38,6 @@ import time
 # ======================================================================
 
 APP = 'meshputer-radio'
-SHORT_APP = 'mpr'                  # the same command, shorter to type
 __version__ = '0.1.0'
 HOME_DIR = os.path.expanduser(os.environ.get('MESHPUTER_RADIO_HOME', '~/.local/share/meshputer-radio'))
 VENV_DIR = os.path.join(HOME_DIR, 'venv')
@@ -104,20 +103,19 @@ def _run(cmd, **kw):
 
 
 def _link_commands():
-    """~/.local/bin/meshputer-radio and the short name mpr, both pointing at this file."""
+    """~/.local/bin/meshputer-radio, pointing at this file."""
     link_dir = os.path.expanduser('~/.local/bin')
     os.makedirs(link_dir, exist_ok=True)
     target = os.path.realpath(__file__)
-    for name in (APP, SHORT_APP):
-        link = os.path.join(link_dir, name)
-        if os.path.lexists(link) and not os.path.islink(link):
-            print(f'  {link} exists and is not a link, left alone')
-            continue
-        if os.path.realpath(link) != target:
-            if os.path.lexists(link):
-                os.remove(link)
-            os.symlink(target, link)
-        print(f'  {link} -> {target}')
+    link = os.path.join(link_dir, APP)
+    if os.path.lexists(link) and not os.path.islink(link):
+        print(f'  {link} exists and is not a link, left alone')
+        return
+    if os.path.realpath(link) != target:
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(target, link)
+    print(f'  {link} -> {target}')
 
 
 LED_RULE_FILE = '/etc/udev/rules.d/99-cardputer-led.rules'
@@ -233,7 +231,7 @@ def _build_lgpio(pip):
     import shutil
     import tarfile
     import tempfile
-    tmp = tempfile.mkdtemp(prefix='mpr-lgpio-')
+    tmp = tempfile.mkdtemp(prefix='meshputer-lgpio-')
     try:
         _run(pip + ['download', '--no-deps', '--no-binary', ':all:', '-q', '-d', tmp, 'lgpio'])
         with tarfile.open(glob.glob(os.path.join(tmp, 'lgpio-*.tar.gz'))[0]) as tf:
@@ -337,7 +335,7 @@ def install(argv):
         _fix_txled(opts.yes)
     print('7/7 radio service (systemd user service; starts the radio at boot)')
     _install_service(not opts.no_autostart, opts.yes)
-    print(f'\nDone. Start: systemctl --user start {SERVICE}   (check: {SHORT_APP} check, with the service stopped)')
+    print(f'\nDone. Start: systemctl --user start {SERVICE}   (wiring test, with the service stopped: {APP} check)')
     return 0
 
 
@@ -421,10 +419,9 @@ def uninstall(argv):
     remove = [SERVICE_FILE] if os.path.exists(SERVICE_FILE) else []
     remove += [os.path.join(home, n) for n in sorted(os.listdir(home))
               if not (opts.keep_identity and n in IDENTITY_FILES)]
-    for name in (APP, SHORT_APP):
-        link = os.path.join(os.path.expanduser('~/.local/bin'), name)
-        if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(__file__):
-            remove.append(link)
+    link = os.path.join(os.path.expanduser('~/.local/bin'), APP)
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(__file__):
+        remove.append(link)
     print('Will remove:')
     for p in remove:
         print('  ' + p)

@@ -13,15 +13,15 @@ On the Cardputer (Raspberry Pi OS, Debian 13 or Kali; SPI enabled; Cap-LoRa-1262
 ```bash
 git clone https://github.com/bramgn/meshputer-radio.git ~/git/meshputer-radio
 ~/git/meshputer-radio/meshputer-radio install --name YourName
-mpr check                                  # wiring test, sends nothing
-systemctl --user start meshputer-radio     # start the radio
+meshputer-radio check                   # wiring test, sends nothing
+systemctl --user start meshputer-radio  # start the radio
 ```
 
 `install` is safe to repeat. It:
 - installs apt packages (asks first, `-y` skips; on Kali it builds lgpio, a few minutes)
 - makes a venv, installs meshcore-pi (our fork)
 - writes `config.toml` with a new node key (`--key HEX` reuses one)
-- links `meshputer-radio` and `mpr` into `~/.local/bin`
+- links `meshputer-radio` into `~/.local/bin`
 - adds a udev rule for the green ACT led (`--no-led` skips)
 - sets up the systemd user service and enables it at boot (`--no-autostart` skips)
 
@@ -42,13 +42,13 @@ tail -f ~/.local/share/meshputer-radio/daemon.log
 The rest:
 
 ```bash
-mpr network up|down       # phone app over TCP, port 5001; then restart the service
-mpr sound off|private|all|test
-mpr check                 # wiring test; stop the service first
-mpr update                # git pull, re-pin meshcore-pi, restart (--check: only look)
+meshputer-radio network up|down  # phone app over TCP, port 5001; then restart the service
+meshputer-radio sound off|private|all|test
+meshputer-radio check            # wiring test; stop the service first
+meshputer-radio update           # git pull, re-pin meshcore-pi, restart (--check: only look)
 ```
 
-**Phone app:** `mpr network up`, restart the service, then connect the MeshCore Android app over TCP/WiFi to the
+**Phone app:** `meshputer-radio network up`, restart the service, then connect the MeshCore Android app over TCP/WiFi to the
 Cardputer's IP (`hostname -I`), port 5001. The phone then is this node. No password: trusted networks only.
 
 **No radio:** if the Cap-LoRa stops answering (taken off) the daemon stops after about two minutes and systemd
