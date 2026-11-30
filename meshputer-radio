@@ -1,0 +1,1358 @@
+#!/usr/bin/env python3
+"""meshputer-radio: the M5 CardputerZero with the Cap-LoRa-1262 as a MeshCore node.
+
+One file. `meshputer-radio install` sets everything up once (apt packages, a venv, meshcore-pi with a few fixes,
+a config with a fresh node identity, a systemd user service). The radio daemon then owns the radio and speaks the
+MeshCore companion protocol on TCP port 5001, so the MeshCore phone app (and any other companion client) can
+connect to it, several at a time.
+
+meshcore-pi (https://github.com/brianwiddas/meshcore-pi, our fork: https://github.com/bramgn/meshcore-pi) drives the SX1262 over SPI; the daemon starts it,
+switches the module's 5V supply and antenna switch, and shares it between clients.
+
+State lives in ~/.local/share/meshputer-radio (override with MESHPUTER_RADIO_HOME):
+  config.toml       radio settings, name and private key of this node (mode 600)
+  meshcore-pi/      the pinned meshcore-pi checkout
+  venv/             Python environment
+  contacts.mesh, channels.json, settings.json, meshcore.log, daemon.log, local-radio.log
+"""
+
+import argparse
+import asyncio
+import collections
+import ctypes
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+
+# ======================================================================
+# bootstrap: paths, installer, re-exec into the venv (stdlib only)
+# ======================================================================
+
+APP = 'meshputer-radio'
+SHORT_APP = 'mpr'                  # the same command, shorter to type
+__version__ = '0.1.0'
+HOME_DIR = os.path.expanduser(os.environ.get('MESHPUTER_RADIO_HOME', '~/.local/share/meshputer-radio'))
+VENV_DIR = os.path.join(HOME_DIR, 'venv')
+VENV_PY = os.path.join(VENV_DIR, 'bin', 'python')
+PI_DIR = os.path.join(HOME_DIR, 'meshcore-pi')
+PI_CONFIG = os.path.join(HOME_DIR, 'config.toml')
+PI_REPO = 'https://github.com/bramgn/meshcore-pi'       # a fork of brianwiddas/meshcore-pi with our fixes as commits
+PI_BRANCH = 'meshputer'
+PI_COMMIT = 'f02c053'       # the tested version (upstream dev 6e8f1ec + 8 fixes)
+UPDATE_REPO = 'https://github.com/bramgn/meshputer-radio.git'      # where `update` looks
+UPDATE_BRANCH = 'master'
+APT_PACKAGES = ['git', 'python3-venv']
+APT_LGPIO = ['python3-rpi-lgpio', 'python3-lgpio']       # Raspberry Pi OS / M5's image; Kali has no such packages
+APT_BUILD = ['swig', 'python3-dev', 'build-essential']   # so lgpio is built from source there
+PIP_PACKAGES = ['meshcore', 'pycryptodome', 'aiotools', 'pyserial_asyncio', 'typing-extensions', 'LoRaRF']
+
+CONFIG_TEMPLATE = """\
+# meshcore-pi configuration for meshputer-radio (M5 CardputerZero + Cap-LoRa-1262)
+interfaces = ["caplora"]
+devices = ["companion"]
+
+[dispatcher]
+pass_internal = true
+
+[interface.caplora]
+type = "lora"
+# EU/UK narrow preset. Change these to match the mesh you want to join.
+frequency = 869618000
+sf = 8
+bw = 62500
+cr = 8
+# dBm. In the EU, 869.4-869.65 MHz allows up to 27 dBm ERP (10% duty cycle);
+# most of the rest of 863-870 MHz only 14 dBm. Check your local rules.
+txpower = 14
+# SX1262 wiring on the CardputerZero: SPI0 CS1 (/dev/spidev0.1), BCM pins
+spi = 0
+cs = 1
+reset = 26
+busy = 22
+irq = 23
+txen = -1
+rxen = -1
+# TCXO on DIO3 (3.0 V), RF switch on DIO2
+dio3.voltage = 3.0
+dio3.tcxo_delay = 10
+dio2.rfswitch = true
+
+[device.companion]
+name = "{name}"
+privatekey = "{key}"
+contacts = "contacts.mesh"
+channelfile = "channels.json"
+add_public_channel = true
+interface = "wifi"
+wifi.port = 5000
+wifi.listen = "127.0.0.1"
+"""
+
+
+def _run(cmd, **kw):
+    print('  $ ' + ' '.join(cmd), flush=True)
+    subprocess.run(cmd, check=True, **kw)
+
+
+def _link_commands():
+    """~/.local/bin/meshputer-radio and the short name mpr, both pointing at this file."""
+    link_dir = os.path.expanduser('~/.local/bin')
+    os.makedirs(link_dir, exist_ok=True)
+    target = os.path.realpath(__file__)
+    for name in (APP, SHORT_APP):
+        link = os.path.join(link_dir, name)
+        if os.path.lexists(link) and not os.path.islink(link):
+            print(f'  {link} exists and is not a link, left alone')
+            continue
+        if os.path.realpath(link) != target:
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(target, link)
+        print(f'  {link} -> {target}')
+
+
+LED_RULE_FILE = '/etc/udev/rules.d/99-cardputer-led.rules'
+LED_RULE = ('SUBSYSTEM=="leds", KERNEL=="ACT", RUN+="/bin/chgrp gpio /sys/class/leds/%k/brightness", '
+            'RUN+="/bin/chmod g+w /sys/class/leds/%k/brightness"\n')
+
+
+def _fix_txled(yes: bool):
+    """The ACT led lights up during a transmission (patch), but on Kali its brightness file is root-only: add a udev
+    rule that gives the gpio group write access, and apply it now."""
+    led = '/sys/class/leds/ACT/brightness'
+    if not os.path.exists(led):
+        print('  no ACT led here: nothing to do')
+        return
+    if os.access(led, os.W_OK):
+        print('  the ACT led is already writable')
+        return
+    if not yes and input(f'  sudo: write {LED_RULE_FILE} so the transmit led works? [Y/n] ').strip().lower() == 'n':
+        print('  skipped (the radio works without the led; run install again to add it)')
+        return
+    try:
+        _run(['sudo', 'tee', LED_RULE_FILE], input=LED_RULE, text=True, stdout=subprocess.DEVNULL)
+        _run(['sudo', 'udevadm', 'control', '--reload'])
+        _run(['sudo', 'udevadm', 'trigger', '--subsystem-match=leds', '--sysname-match=ACT'])
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(f'  could not set up the led rule ({e}); the radio works without it')
+        return
+    time.sleep(1)
+    print('  ok: the transmit led is writable' if os.access(led, os.W_OK)
+          else '  rule written, but the led is not writable yet (is your user in the gpio group? log in again)')
+
+
+SERVICE = 'meshputer-radio.service'
+SERVICE_FILE = os.path.expanduser(f'~/.config/systemd/user/{SERVICE}')
+
+
+def _service_text() -> str:
+    log_file = os.path.join(HOME_DIR, 'daemon.log')
+    return (f'[Unit]\nDescription=meshputer-radio: MeshCore node on the Cap-LoRa-1262\n'
+            f'StartLimitIntervalSec=600\nStartLimitBurst=5\n\n'
+            f'[Service]\nType=simple\nWorkingDirectory={HOME_DIR}\nEnvironment=PYTHONUNBUFFERED=1\n'
+            f'ExecStart={VENV_PY} {os.path.realpath(__file__)} daemon\n'
+            f'Restart=always\nRestartSec=10\nTimeoutStopSec=20\n'
+            f'StandardOutput=append:{log_file}\nStandardError=append:{log_file}\n\n'
+            f'[Install]\nWantedBy=default.target\n')
+
+
+def _systemctl(*args, timeout=30):
+    """`systemctl --user ARGS`; a CompletedProcess, or None when systemctl or the user manager is not there."""
+    if not shutil.which('systemctl'):
+        return None
+    try:
+        r = subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r if 'Failed to connect' not in r.stderr else None
+
+
+def _install_service(autostart: bool, yes: bool):
+    """The radio daemon as a systemd user service (started with systemctl; enabled, it starts at boot)."""
+    if not shutil.which('systemctl'):
+        print('  no systemd here: the radio runs as a systemd service, so this step is skipped')
+        return
+    os.makedirs(os.path.dirname(SERVICE_FILE), exist_ok=True)
+    old = open(SERVICE_FILE).read() if os.path.exists(SERVICE_FILE) else None
+    if old != _service_text():
+        with open(SERVICE_FILE, 'w') as f:
+            f.write(_service_text())
+        print(f'  wrote {SERVICE_FILE}')
+    r = _systemctl('daemon-reload')
+    if r is None or r.returncode:
+        print(f'  the systemd user manager is not reachable (log in again, or reboot); run {APP} install again to finish this step')
+        return
+    if autostart:
+        service_enable(yes)
+    else:
+        print(f'  skipped autostart (--no-autostart); later: systemctl --user enable {SERVICE}')
+
+
+def service_enable(yes: bool = True) -> int:
+    """Start the radio at boot: enable the user service, and linger so the user manager runs without a login."""
+    if not os.path.exists(SERVICE_FILE):
+        print(f'{APP}: no radio service yet; run: {APP} install')
+        return 1
+    r = _systemctl('enable', SERVICE)
+    if r is None or r.returncode:
+        print(f'{APP}: could not enable the service: {(r.stderr if r else "systemd is not reachable").strip()}')
+        return 1
+    user = os.environ.get('USER') or str(os.getuid())
+    if subprocess.run(['loginctl', 'enable-linger'], capture_output=True).returncode:
+        if not yes and input(f'  sudo: loginctl enable-linger {user} (so the radio starts at boot, before a login)? [Y/n] ').strip().lower() == 'n':
+            print('  skipped: the radio then starts at your first login')
+            return 0
+        try:
+            _run(['sudo', 'loginctl', 'enable-linger', user])
+        except (subprocess.CalledProcessError, OSError) as e:
+            print(f'  could not enable linger ({e}): the radio starts at your first login')
+            return 0
+    print(f'  ok: starts at boot; start it now with: systemctl --user start {SERVICE}')
+    return 0
+
+
+def _apt_has(pkg: str) -> bool:
+    """Is `pkg` installable from the configured apt sources?"""
+    out = subprocess.run(['apt-cache', 'policy', pkg], capture_output=True, text=True).stdout
+    return 'Candidate:' in out and '(none)' not in out.split('Candidate:', 1)[1].split('\n', 1)[0]
+
+
+def _build_lgpio(pip):
+    """Build the lgpio python module from the PyPI source into the venv. Needed where apt has no python3-lgpio (Kali):
+    the swig wrapper uses the Python 2 API names, and GCC 15 defaults to C23, which the C sources do not compile as."""
+    import glob
+    import shutil
+    import tarfile
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix='mpr-lgpio-')
+    try:
+        _run(pip + ['download', '--no-deps', '--no-binary', ':all:', '-q', '-d', tmp, 'lgpio'])
+        with tarfile.open(glob.glob(os.path.join(tmp, 'lgpio-*.tar.gz'))[0]) as tf:
+            tf.extractall(tmp)
+        src = glob.glob(os.path.join(tmp, 'lgpio-*', ''))[0]
+        wrapper = os.path.join(src, 'lgpio.i')
+        with open(wrapper) as f:
+            text = f.read()
+        for old, new in (('PyInt_FromLong', 'PyLong_FromLong'), ('PyString_FromString', 'PyUnicode_FromString'),
+                         ('PyInt_AsLong', 'PyLong_AsLong'), ('PyInt_Check', 'PyLong_Check'),
+                         ('PyString_AsString', 'PyUnicode_AsUTF8'), ('PyString_Check', 'PyUnicode_Check')):
+            text = text.replace(old, new)
+        with open(wrapper, 'w') as f:
+            f.write(text)
+        env = dict(os.environ, PYPI='1', CFLAGS='-std=gnu17 -Wno-incompatible-pointer-types -Wno-int-conversion')
+        _run(pip + ['install', '-q', src], env=env)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def pin_meshcore_pi():
+    """meshcore-pi (our fork) at the tested commit: clone when missing, and put it right when it is somewhere else
+    or has local changes (an older install had upstream plus loose patches)."""
+    if not os.path.isdir(os.path.join(PI_DIR, '.git')):
+        _run(['git', 'clone', '-q', '--branch', PI_BRANCH, PI_REPO, PI_DIR])
+    head = subprocess.run(['git', '-C', PI_DIR, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(['git', '-C', PI_DIR, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True).stdout.strip()
+    if head == PI_COMMIT and not dirty:
+        print(f'  meshcore-pi {PI_COMMIT}: ok')
+        return
+    _run(['git', '-C', PI_DIR, 'remote', 'set-url', 'origin', PI_REPO])
+    _run(['git', '-C', PI_DIR, 'fetch', '-q', 'origin', PI_BRANCH])
+    _run(['git', '-C', PI_DIR, 'checkout', '-q', '-f', PI_COMMIT])
+    print(f'  meshcore-pi set to {PI_COMMIT}')
+
+
+def install(argv):
+    ap = argparse.ArgumentParser(prog=f'{APP} install', description='Set up meshcore-pi, a venv, a config and the service.')
+    ap.add_argument('--name', default='Cardputer', help='node name (default: Cardputer)')
+    ap.add_argument('--key', metavar='HEX', help='reuse a private key (64 hex) instead of a new one')
+    ap.add_argument('-y', '--yes', action='store_true', help='no questions before sudo')
+    ap.add_argument('--no-led', action='store_true',
+                    help='skip the udev rule for the ACT led')
+    ap.add_argument('--no-autostart', action='store_true',
+                    help='do not enable the service at boot')
+    opts = ap.parse_args(argv)
+    if opts.key and not re.fullmatch(r'[0-9a-fA-F]{64}', opts.key):
+        raise SystemExit('--key must be 64 hex characters')
+    os.makedirs(HOME_DIR, exist_ok=True)
+    if not os.path.exists('/dev/spidev0.1'):
+        print('warning: /dev/spidev0.1 not found; is SPI enabled and is this a CardputerZero?')
+
+    print('1/7 apt packages')
+    lgpio_apt = all(_apt_has(p) for p in APT_LGPIO)
+    missing = [p for p in APT_PACKAGES + (APT_LGPIO if lgpio_apt else APT_BUILD)
+               if subprocess.run(['dpkg', '-s', p], capture_output=True).returncode != 0]
+    if missing:
+        if not opts.yes and input(f'  sudo apt-get install {" ".join(missing)} ? [Y/n] ').strip().lower() == 'n':
+            raise SystemExit('aborted')
+        _run(['sudo', 'apt-get', 'install', '-y'] + missing)
+    else:
+        print('  all present')
+
+    print('2/7 python venv')
+    if not os.path.isfile(VENV_PY):
+        _run([sys.executable, '-m', 'venv', '--system-site-packages', VENV_DIR])
+    pip = [VENV_PY, '-m', 'pip']
+    _run(pip + ['install', '--retries', '10', '--timeout', '60', '-q'] + PIP_PACKAGES)
+    # LoRaRF pulls in RPi.GPIO, which shadows the rpi-lgpio shim from apt (the Pi 5 style GPIO API)
+    subprocess.run(pip + ['uninstall', '-y', '-q', 'RPi.GPIO'], capture_output=True)
+    check_cmd = [VENV_PY, '-c', 'import RPi.GPIO as G, LoRaRF, meshcore; print(G.__file__)']
+    check = subprocess.run(check_cmd, capture_output=True, text=True)
+    if check.returncode != 0 and not lgpio_apt:
+        print('  no apt package for lgpio on this system: building it from source (a few minutes)')
+        _build_lgpio(pip)
+        _run(pip + ['install', '--retries', '10', '--timeout', '60', '-q', 'rpi-lgpio'])
+        check = subprocess.run(check_cmd, capture_output=True, text=True)
+    if check.returncode != 0:
+        raise SystemExit('python check failed:\n' + check.stderr.strip())
+    print('  ok:', check.stdout.strip())
+
+    print('3/7 meshcore-pi (our fork, tested commit)')
+    pin_meshcore_pi()
+
+    print('4/7 config')
+    if os.path.exists(PI_CONFIG):
+        print(f'  keeping existing {PI_CONFIG}')
+    else:
+        key = (opts.key or os.urandom(32).hex()).lower()
+        fd = os.open(PI_CONFIG, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(CONFIG_TEMPLATE.format(name=opts.name.replace('"', ''), key=key))
+        print(f'  wrote {PI_CONFIG} (mode 600; contains this node\'s private key)')
+
+    print('5/7 command')
+    _link_commands()
+    print('6/7 transmit led')
+    if opts.no_led:
+        print('  skipped (--no-led)')
+    else:
+        _fix_txled(opts.yes)
+    print('7/7 radio service (systemd user service; starts the radio at boot)')
+    _install_service(not opts.no_autostart, opts.yes)
+    print(f'\nDone. Start: systemctl --user start {SERVICE}   (check: {SHORT_APP} check, with the service stopped)')
+    return 0
+
+
+IDENTITY_FILES = ('config.toml', 'contacts.mesh', 'channels.json')
+
+
+def _running_pids():
+    """pids of a running meshputer-radio or of the meshcore-pi it started (other than this process)."""
+    me, found = os.getpid(), []
+    script = os.path.realpath(__file__)
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            with open(f'/proc/{entry}/cmdline', 'rb') as f:
+                args = f.read().decode(errors='replace').split('\0')
+        except OSError:
+            continue
+        if any(a.startswith(PI_DIR + os.sep) and a.endswith('meshcore.py') for a in args) or \
+                (script in [os.path.realpath(a) for a in args[1:3] if a] and 'uninstall' not in args):
+            found.append(int(entry))
+    return found
+
+
+def _stop_radio_for_uninstall():
+    """Stop the radio daemon (the service or a detached one) unless a client is connected. Only names defined before
+    the bootstrap: install and uninstall run before the rest of the script is loaded."""
+    def daemon():
+        try:
+            with open(os.path.join(HOME_DIR, 'daemon.pid')) as f:
+                pid = int(f.read())
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                return pid if 'daemon' in f.read().decode(errors='replace').split('\0') else None
+        except (OSError, ValueError):
+            return None
+    pid = daemon()
+    if pid is None:
+        return
+    try:
+        with open(os.path.join(HOME_DIR, 'daemon.status')) as f:
+            windows = json.load(f).get('clients', 0)
+    except (OSError, ValueError):
+        windows = 0
+    if windows:
+        raise SystemExit(f'{windows} client(s) are connected (a chat window or the phone app); disconnect them first')
+    if os.path.exists(SERVICE_FILE):
+        _systemctl('stop', SERVICE, timeout=40)
+    if daemon() is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(100):
+        if daemon() is None:
+            print('radio daemon stopped')
+            return
+        time.sleep(0.1)
+    raise SystemExit(f'the radio daemon (pid {pid}) did not stop within 10 s')
+
+
+def uninstall(argv):
+    ap = argparse.ArgumentParser(prog=f'{APP} uninstall', description='Remove what install made.')
+    ap.add_argument('--delete-identity', action='store_true',
+                    help='also remove the key (config.toml), contacts, channels: next install is a new node')
+    ap.add_argument('-y', '--yes', action='store_true', help='no confirmation')
+    opts = ap.parse_args(argv)
+    opts.keep_identity = not opts.delete_identity
+
+    home = os.path.realpath(HOME_DIR)
+    if home in ('/', os.path.realpath(os.path.expanduser('~'))) or not any(
+            os.path.lexists(os.path.join(home, n)) for n in
+            ('venv', 'meshcore-pi', 'config.toml', 'contacts.mesh', 'channels.json', 'meshcore.log', 'local-radio.log',
+             '.lgd-nfy0')):
+        print(f'nothing to remove: {HOME_DIR} does not look like a {APP} install')
+        return 0
+    _stop_radio_for_uninstall()
+    pids = _running_pids()
+    if pids:
+        raise SystemExit(f'{APP} or its radio daemon is still running (pid {", ".join(map(str, pids))}); close it, or run: systemctl --user stop {SERVICE}')
+
+    remove = [SERVICE_FILE] if os.path.exists(SERVICE_FILE) else []
+    remove += [os.path.join(home, n) for n in sorted(os.listdir(home))
+              if not (opts.keep_identity and n in IDENTITY_FILES)]
+    for name in (APP, SHORT_APP):
+        link = os.path.join(os.path.expanduser('~/.local/bin'), name)
+        if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(__file__):
+            remove.append(link)
+    print('Will remove:')
+    for p in remove:
+        print('  ' + p)
+    if opts.keep_identity:
+        print(f'Keeping: {", ".join(n for n in IDENTITY_FILES if os.path.exists(os.path.join(home, n)))}')
+    elif os.path.exists(PI_CONFIG):
+        print(f'\nWarning: {PI_CONFIG} holds this node\'s private key. Removing it gives you a new identity,\n'
+              f'and others will see a new node. Copy the privatekey line first if you may want it back.')
+    if not opts.yes and input('Continue? [y/N] ').strip().lower() != 'y':
+        print('aborted')
+        return 1
+    if SERVICE_FILE in remove:
+        _systemctl('disable', SERVICE)
+    for p in remove:
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        else:
+            os.remove(p)                 # files, symlinks and the FIFO that lgpio leaves behind (.lgd-nfy0)
+    if not opts.keep_identity:
+        try:
+            os.rmdir(home)
+        except OSError:
+            pass
+    print('Removed.')
+    return 0
+
+
+def check() -> int:
+    """Wiring test for this board's SX1262, without airtime: RESET/BUSY handshake, an SPI read, the I2C expander
+    and DIO1. Uses the pins from config.toml (the CardputerZero's own mapping when there is none)."""
+    import glob
+    import tomllib
+    results = []
+
+    def report(ok, text):
+        print(f'[{ {True: " ok ", False: "FAIL", None: "info"}[ok] }] {text}', flush=True)
+        results.append(ok)
+
+    try:
+        with open(PI_CONFIG, 'rb') as f:
+            cfg = tomllib.load(f)
+        icfg = cfg['interface'][(cfg.get('interfaces') or ['caplora'])[0]]
+    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError):
+        icfg = {}
+        report(None, f'no usable {PI_CONFIG}; using the CardputerZero mapping')
+    spi, cs = icfg.get('spi', 0), icfg.get('cs', 1)
+    reset, busy, irq = icfg.get('reset', 26), icfg.get('busy', 22), icfg.get('irq', 23)
+    report(None, f'pins: RESET GPIO{reset}, BUSY GPIO{busy}, DIO1 GPIO{irq}, SPI{spi} CS{cs}')
+
+    pids = _running_pids()
+    if pids:
+        report(False, f'{APP} or its radio daemon is running (pid {", ".join(map(str, pids))}); close it, or run: systemctl --user stop {SERVICE}')
+        return 1
+    dev = f'/dev/spidev{spi}.{cs}'
+    if not os.path.exists(dev):
+        report(False, f'{dev} does not exist (is SPI enabled?)')
+        return 1
+    report(True, f'{dev} exists')
+    try:
+        import RPi.GPIO as GPIO
+        import spidev
+    except ImportError as e:
+        report(False, f'missing Python module ({e}); run: {APP} install')
+        return 1
+
+    try:
+        with open(LED_5V) as f:
+            old_5v = f.read().strip()
+    except OSError:
+        old_5v = None
+    GPIO.setwarnings(False)
+    GPIO.setmode(GPIO.BCM)
+    spidev_dev = None
+    try:
+        _set_5v(True)
+        time.sleep(0.5)
+        report(None if old_5v is not None else False,
+               '5V supply of the module switched on' if old_5v is not None else f'no {LED_5V}: cannot switch the 5V supply')
+        try:
+            GPIO.setup(reset, GPIO.OUT, initial=GPIO.HIGH)
+            GPIO.setup(busy, GPIO.IN)
+        except Exception as e:
+            report(False, f'GPIO{reset}/GPIO{busy} cannot be claimed ({e}); something else uses them')
+            return 1
+
+        # 1. RESET / BUSY: BUSY is high while the chip is in reset and drops once it has started
+        def wait_busy_low(limit=1.0):
+            t = time.perf_counter()
+            while GPIO.input(busy):
+                if time.perf_counter() - t > limit:
+                    return None
+                time.sleep(0.0005)
+            return (time.perf_counter() - t) * 1000
+
+        GPIO.output(reset, GPIO.LOW)
+        time.sleep(0.05)
+        in_reset = GPIO.input(busy)
+        GPIO.output(reset, GPIO.HIGH)
+        time.sleep(0.001)
+        settle = wait_busy_low()
+        if in_reset and settle is not None:
+            report(True, f'BUSY (GPIO{busy}) follows RESET (GPIO{reset}): high in reset, low again {settle + 1:.0f} ms after release')
+        elif not in_reset:
+            report(False, f'BUSY (GPIO{busy}) did not go high while RESET (GPIO{reset}) was held: wrong pins, or no SX1262')
+        else:
+            report(False, f'BUSY (GPIO{busy}) stays high after RESET: chip not starting (no power, or wrong pin)')
+
+        # 2. the chip over SPI: GetStatus and the LoRa sync word register (reset default 0x1424)
+        try:
+            spidev_dev = spidev.SpiDev()
+            spidev_dev.open(spi, cs)
+            spidev_dev.max_speed_hz = 1000000
+            spidev_dev.mode = 0
+            if wait_busy_low() is None:
+                raise RuntimeError('BUSY never went low')
+            status = spidev_dev.xfer2([0xC0, 0x00])[1]
+            mode = (status >> 4) & 7
+            modes = {2: 'STDBY_RC', 3: 'STDBY_XOSC', 4: 'FS', 5: 'RX', 6: 'TX'}
+            report(mode in (2, 3), f'SX1262 answers on SPI{spi}.{cs}: status 0x{status:02X}, chip mode {modes.get(mode, mode)}')
+            wait_busy_low()
+            sync = spidev_dev.xfer2([0x1D, 0x07, 0x40, 0x00, 0x00, 0x00])[4:6]
+            report(sync == [0x14, 0x24], f'sync word register 0x0740 reads 0x{sync[0]:02X}{sync[1]:02X} (reset default 0x1424)')
+        except Exception as e:
+            report(False, f'SPI to the SX1262 failed: {e}')
+
+        # 3. the I2C expander (PI4IOE5V6408, address 0x43): read only
+        import fcntl
+        found = None
+        for bus in sorted(glob.glob('/dev/i2c-*')):
+            try:
+                fd = os.open(bus, os.O_RDWR)
+            except OSError:
+                continue
+            try:
+                fcntl.ioctl(fd, 0x0703, 0x43)                     # I2C_SLAVE
+                regs = {}
+                for reg in (0x01, 0x03, 0x05, 0x0F):
+                    os.write(fd, bytes([reg]))
+                    regs[reg] = os.read(fd, 1)[0]
+                if regs[0x01] >> 5 == 5:                         # manufacturer id of the PI4IOE5V6408
+                    found = (bus, regs)
+                    break
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        if found:
+            bus, regs = found
+            mode = 'output' if regs[0x03] & 1 else 'input'
+            report(True, f'IO expander PI4IOE5V6408 found at 0x43 on {bus}; P0 is an {mode}, reads {"high" if regs[0x0F] & 1 else "low"}')
+        else:
+            report(False, 'no IO expander at 0x43 on any I2C bus (is the Cap fitted and the 5V supply on?)')
+
+        # 4. DIO1 must be free for meshcore-pi to claim
+        try:
+            GPIO.setup(irq, GPIO.IN)
+            report(True, f'DIO1 (GPIO{irq}) can be claimed; reads {"high" if GPIO.input(irq) else "low"} while idle')
+        except Exception as e:
+            report(False, f'DIO1 (GPIO{irq}) cannot be claimed ({e}); the kernel or another program uses it')
+    finally:
+        if spidev_dev is not None:
+            spidev_dev.close()
+        GPIO.cleanup()
+        if old_5v is not None:
+            try:
+                with open(LED_5V, 'w') as f:
+                    f.write(old_5v)
+            except OSError:
+                pass
+
+    bad = results.count(False)
+    print('\nAll checks passed: the wiring matches this configuration.' if not bad
+          else f'\n{bad} check(s) failed: this board may not match the pins in {PI_CONFIG}.')
+    return 1 if bad else 0
+
+
+
+def _bootstrap():
+    if sys.argv[1:2] in (['--version'], ['-V']):
+        print(f'{APP} {__version__}')
+        sys.exit(0)
+    if sys.argv[1:2] in (['-h'], ['--help']):
+        print(USAGE)
+        sys.exit(0)
+    if sys.argv[1:2] == ['install']:
+        sys.exit(install(sys.argv[2:]))
+    if sys.argv[1:2] == ['uninstall']:
+        sys.exit(uninstall(sys.argv[2:]))
+    if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
+        if not os.path.isfile(VENV_PY):
+            sys.exit(f'{APP}: not set up yet. Run: {sys.argv[0]} install')
+        os.execv(VENV_PY, [VENV_PY, os.path.realpath(__file__)] + sys.argv[1:])
+
+
+USAGE = f"""usage: {APP} COMMAND
+
+  network up|down                phone app over TCP, port 5001
+  sound off|private|all|test     chime on new message
+  check                          wiring test, no airtime
+  install [--name NAME] [--key HEX] [--no-led] [--no-autostart] [-y]
+  uninstall [--delete-identity] [-y]
+  update [--check]               git pull, re-pin meshcore-pi
+
+start, stop, boot: systemctl --user start|stop|enable|disable|status {SERVICE}"""
+
+
+_bootstrap()
+
+log = logging.getLogger(APP)
+
+
+HOST, PORT = '127.0.0.1', 5000          # meshcore-pi's companion wifi.listen / wifi.port
+PI_PYTHON = VENV_PY
+SPIDEV = '/dev/spidev0.1'                # Cap-LoRa-1262 sits on SPI0 CS1
+LED_5V = '/sys/class/leds/ext_5v_out/brightness'
+
+
+LOG_FILE = os.path.join(HOME_DIR, 'local-radio.log')
+READY = b'Server listening on'
+START_TIMEOUT = 25.0
+
+
+def available() -> bool:
+    """True on a machine where the local radio can be started."""
+    return (os.path.exists(SPIDEV) and os.path.isfile(PI_PYTHON) and os.path.isfile(PI_CONFIG)
+            and os.path.isfile(os.path.join(PI_DIR, 'meshcore.py')))
+
+
+def _pi_env() -> dict:
+    # meshcore-pi does sys.path.append("./lib/pure25519"), relative to the cwd; we run it from HOME_DIR
+    libs = [os.path.join(PI_DIR, 'lib', 'pure25519'), os.path.join(PI_DIR, 'lib', 'ESPythoNOW')]
+    return dict(os.environ, PYTHONPATH=os.pathsep.join(libs + [os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
+
+
+def _set_5v(on: bool):
+    try:
+        with open(LED_5V, 'w') as f:
+            f.write('255' if on else '0')
+    except OSError:
+        pass                              # no such LED (not a Cardputer) or no permission
+
+
+CAP_I2C, CAP_EXPANDER = '/dev/i2c-1', 0x43       # the Cap LoRa-1262's PI4IOE5V6408 I/O expander
+
+
+def _expander_io(fd: int):
+    def rd(reg: int) -> int:
+        os.write(fd, bytes([reg]))
+        return os.read(fd, 1)[0]
+
+    def wr(reg: int, value: int):
+        os.write(fd, bytes([reg, value]))
+    return rd, wr
+
+
+def cap_antenna_on() -> dict | None:
+    """Switch the Cap LoRa-1262's antenna switch on: pin P0 of its PI4IOE5V6408 expander must be an output driven high
+    (M5Stack's own app does the same). meshcore-pi never touches the expander, and with P0 left as a pulled-down input the
+    link was 10 to 15 dB weaker. Only P0 is changed. Returns the registers to restore, or None (no Cap, or no expander)."""
+    import fcntl
+    try:
+        fd = os.open(CAP_I2C, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(fd, 0x0703, CAP_EXPANDER)                 # I2C_SLAVE
+        rd, wr = _expander_io(fd)
+        for attempt in range(10):                             # the expander needs a moment after the 5V rail comes on
+            try:
+                ident = rd(0x01)
+                break
+            except OSError:
+                if attempt == 9:
+                    return None
+                time.sleep(0.05)
+        if ident & 0xfc != 0xa0:
+            log.warning('Cap expander at 0x%02x did not identify itself (id 0x%02x); antenna switch left alone', CAP_EXPANDER, ident)
+            return None
+        saved = {reg: rd(reg) for reg in (0x03, 0x05, 0x07, 0x0b)}
+        for reg, value in ((0x05, saved[0x05] | 1), (0x0b, saved[0x0b] & ~1),         # latch high first, no pull on P0,
+                           (0x03, saved[0x03] | 1), (0x07, saved[0x07] & ~1)):        # then make it an active output
+            wr(reg, value)
+        if not (rd(0x05) & 1 and rd(0x03) & 1 and not rd(0x07) & 1):
+            log.warning('Cap antenna switch: P0 did not read back as an output driven high')
+            return None
+        log.info('Cap LoRa-1262 antenna switch on (expander P0 high)')
+        return saved
+    except OSError as e:
+        log.warning('Cap antenna switch: %s', e)
+        return None
+    finally:
+        os.close(fd)
+
+
+def cap_antenna_off(saved: dict | None):
+    if not saved:
+        return
+    try:
+        fd = os.open(CAP_I2C, os.O_RDWR)
+    except OSError:
+        return
+    try:
+        import fcntl
+        fcntl.ioctl(fd, 0x0703, CAP_EXPANDER)
+        rd, wr = _expander_io(fd)
+        wr(0x07, rd(0x07) | 1)                                 # P0 off the pin first, then put the rest back
+        for reg in (0x05, 0x0b, 0x03, 0x07):
+            wr(reg, (rd(reg) & ~1) | (saved[reg] & 1))
+    except OSError:
+        pass                                                   # the rail may already be off
+    finally:
+        os.close(fd)
+
+
+def _port_free() -> bool:
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((HOST, PORT))
+        except OSError:
+            return False
+    return True
+
+
+def _die_with_parent():
+    # if the app is killed outright, don't leave meshcore-pi hogging SPI and a CPU core
+    try:
+        ctypes.CDLL('libc.so.6', use_errno=True).prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _tail(path: str, start: int, lines: int = 3) -> str:
+    try:
+        with open(path, 'rb') as f:
+            f.seek(start)
+            text = f.read().decode(errors='replace')
+    except OSError:
+        return ''
+    return ' | '.join(text.strip().splitlines()[-lines:])
+
+
+
+class LocalRadio:
+    def __init__(self):
+        self.proc = None
+        self.cap = None                   # the expander registers to restore (see cap_antenna_on)
+
+    async def start(self):
+        # A start right after another radio was stopped can find the GPIO lines still claimed; meshcore-pi
+        # then keeps running with a half-configured radio (it never completes a transmit). Detect and retry.
+        for attempt in range(3):
+            try:
+                return await self._start_once()
+            except RuntimeError as e:
+                if attempt == 2 or 'already in use' in str(e) or 'not available' in str(e):
+                    raise
+                await asyncio.sleep(3)
+
+    async def _start_once(self):
+        if not available():
+            raise RuntimeError(f'local radio not available (need {SPIDEV}); run: {APP} install')
+        if not _port_free():
+            raise RuntimeError(f'port {PORT} already in use (is meshcore-pi already running?)')
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        start_at = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
+        _set_5v(True)
+        await asyncio.sleep(0.2)
+        self.cap = await asyncio.to_thread(cap_antenna_on)
+        try:
+            with open(LOG_FILE, 'ab') as log:
+                self.proc = await asyncio.create_subprocess_exec(
+                    PI_PYTHON, os.path.join(PI_DIR, 'meshcore.py'), PI_CONFIG, cwd=HOME_DIR, env=_pi_env(),
+                    stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
+                    start_new_session=True, preexec_fn=_die_with_parent)
+            # meshcore-pi writes its own meshcore.log (in HOME_DIR); its stdout/stderr (tracebacks) land in LOG_FILE.
+            # Ready = the companion server is listening, which it logs to meshcore.log.
+            pi_log = os.path.join(HOME_DIR, 'meshcore.log')
+            pi_start = os.path.getsize(pi_log) if os.path.exists(pi_log) else 0
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + START_TIMEOUT
+            while loop.time() < deadline:
+                if self.proc.returncode is not None:
+                    detail = _tail(LOG_FILE, start_at) or _tail(pi_log, pi_start, 1)
+                    raise RuntimeError(f'meshcore-pi exited ({self.proc.returncode}): {detail}')
+                try:
+                    with open(pi_log, 'rb') as f:
+                        f.seek(0 if os.path.getsize(pi_log) < pi_start else pi_start)
+                        text = f.read()
+                    if b'Unable to configure interface' in text:
+                        raise RuntimeError('meshcore-pi could not set up the radio (GPIO busy?)')
+                    if READY in text:
+                        await asyncio.sleep(0.3)
+                        return
+                except OSError:
+                    pass
+                await asyncio.sleep(0.25)
+            raise RuntimeError(f'meshcore-pi did not start within {START_TIMEOUT:.0f}s')
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def stop(self):
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        cap, self.cap = self.cap, None
+        await asyncio.to_thread(cap_antenna_off, cap)
+        _set_5v(False)
+
+
+
+DAEMON_PORT = int(os.environ.get('MESHPUTER_RADIO_PORT', '5001'))
+DAEMON_PID = os.path.join(HOME_DIR, 'daemon.pid')
+INBOX_FILE = os.path.join(HOME_DIR, 'inbox.json')
+MAX_MISSES = 3                             # this many unanswered battery requests in a row (about 2 minutes): the radio is gone
+REQUEST_TIMEOUT = 10.0                      # how long the radio gets to answer one request
+MSG_FRAMES = (7, 8, 16, 17)                 # a message, as an answer to "next message" (old and v3 formats)
+
+
+def _wire(prefix: bytes, payload: bytes) -> bytes:
+    return prefix + len(payload).to_bytes(2, 'little') + payload
+
+
+async def _read_frame(reader, prefix: bytes) -> bytes:
+    """One companion frame: '<' (to the radio) or '>' (from it), a 2-byte length, the payload."""
+    while True:
+        while await reader.readexactly(1) != prefix:
+            pass
+        payload = await reader.readexactly(int.from_bytes(await reader.readexactly(2), 'little'))
+        if payload:
+            return payload
+
+
+def _network_on() -> bool:
+    """Should the daemon listen on every network interface (for the MeshCore phone app over TCP), not just localhost?"""
+    return bool(load_settings().get('network'))
+
+
+SOUND_MODES = ('off', 'private', 'all')
+STATUS_FILE = os.path.join(HOME_DIR, 'daemon.status')
+SOUND_DIR = os.path.join(HOME_DIR, 'sounds')
+
+
+SETTINGS_FILE = os.path.join(HOME_DIR, 'settings.json')       # network, sound
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_FILE) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_setting(name: str, value):
+    """Change one setting (read-modify-write, so the others are not touched)."""
+    cfg = load_settings()
+    cfg[name] = value
+    try:
+        os.makedirs(HOME_DIR, exist_ok=True)
+        with open(SETTINGS_FILE + '.tmp', 'w') as f:
+            json.dump(cfg, f, indent=1)
+        os.replace(SETTINGS_FILE + '.tmp', SETTINGS_FILE)
+    except OSError as e:
+        print(f'{APP}: could not save the settings: {e}')
+
+
+def sound_mode() -> str:
+    mode = load_settings().get('sound', 'private')
+    return mode if mode in SOUND_MODES else 'private'
+
+
+def sound_device() -> list:
+    """aplay arguments for the CardputerZero's own codec (the first sound card that is not HDMI)."""
+    dev = os.environ.get('MESHPUTER_RADIO_SOUND_DEVICE')
+    if dev:
+        return [] if dev == 'default' else ['-D', dev]
+    try:
+        with open('/proc/asound/cards') as f:
+            for line in f:
+                m = re.match(r'\s*(\d+)\s+\[(\S+)\s*\]', line)
+                if m and 'hdmi' not in m.group(2).lower():
+                    return ['-D', f'plughw:{m.group(1)},0']
+    except OSError:
+        pass
+    return []
+
+
+def chime_file(kind: str) -> str:
+    """A wav for a private message (a short low tone, then a longer one an octave up) or a channel message (one low tone); made on first use.
+    The codec needs a moment to wake up, so the file starts with silence (without it a short beep is swallowed)."""
+    import wave, struct
+    path = os.path.join(SOUND_DIR, f'{kind}-5.wav')
+    if not os.path.exists(path):
+        os.makedirs(SOUND_DIR, exist_ok=True)
+        rate = 48000
+        out = [0] * int(rate * 0.7)
+        for freq, dur in (((740, 0.11), (1480, 0.2)) if kind == 'private' else ((587, 0.25),)):      # private: "tu-DUU", low then an octave up
+            n = int(rate * dur)
+            fade = n // 4                                     # a short tone must not be mostly fade
+            out += [int(26000 * min(1, i / 150, (n - i) / min(2000, fade)) * math.sin(2 * math.pi * freq * i / rate)) for i in range(n)]
+        out += [0] * int(rate * 0.1)
+        with wave.open(path, 'wb') as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b''.join(struct.pack('<hh', v, v) for v in out))
+    return path
+
+
+def play_chime_now(kind: str = 'private') -> str | None:
+    """Play a chime and wait for it (the `sound test`); returns an error text, or None."""
+    try:
+        r = subprocess.run(['aplay', '-q'] + sound_device() + [chime_file(kind)], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return 'aplay not found (install alsa-utils)'
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    return r.stderr.strip() or None if r.returncode else None
+
+
+class _Client:
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+        self.queue: collections.deque = collections.deque()      # messages this window has not fetched yet
+
+    def send(self, payload: bytes):
+        if self.writer.is_closing():
+            return
+        if self.writer.transport.get_write_buffer_size() > 1 << 20:      # a window that stopped reading
+            self.writer.close()
+            return
+        self.writer.write(_wire(b'>', payload))
+
+
+def persist_txpower(dbm: int):
+    """Write the TX power into meshcore-pi's config, so it survives a restart of the radio."""
+    try:
+        with open(PI_CONFIG) as f:
+            text = f.read()
+        new, n = re.subn(r'(?m)^txpower\s*=.*$', f'txpower = {dbm}', text)
+        if n:
+            tmp = PI_CONFIG + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(new)
+            os.replace(tmp, PI_CONFIG)
+            log.info('TX power %d dBm saved in %s', dbm, PI_CONFIG)
+    except OSError as e:
+        log.warning('could not save the TX power: %s', e)
+
+
+class Daemon:
+    def __init__(self, upstream=None):
+        self.upstream = upstream              # (host, port) of a companion to use as is (tests); else run meshcore-pi
+        self.radio = None if upstream else LocalRadio()
+        self.clients: set = set()
+        self.inbox: collections.deque = collections.deque(self._load_inbox())     # messages nobody has fetched
+        self.lock = asyncio.Lock()            # one request to the radio at a time
+        self.responses: asyncio.Queue = asyncio.Queue()
+        self.wake_drain = asyncio.Event()
+        self.stopping = asyncio.Event()
+        self.up_reader = self.up_writer = None
+        self.misses = 0                       # requests in a row the radio did not answer
+        self.failed = False                   # stopping because the radio is gone: exit non-zero, so systemd tries again
+        self.started = time.time()
+        self.last_chime = 0.0
+        self.no_sound = False
+        self.sock = None
+
+    # ---- messages nobody has picked up yet, kept across a restart of the daemon
+    @staticmethod
+    def _load_inbox() -> list:
+        try:
+            with open(INBOX_FILE) as f:
+                return [bytes.fromhex(h) for h in json.load(f)]
+        except (OSError, ValueError):
+            return []
+
+    def _save_inbox(self):
+        try:
+            with open(INBOX_FILE + '.tmp', 'w') as f:
+                json.dump([b.hex() for b in self.inbox], f)
+            os.replace(INBOX_FILE + '.tmp', INBOX_FILE)
+        except OSError as e:
+            log.warning('could not save the inbox: %s', e)
+
+    # ---- the radio
+    async def _request(self, payload: bytes) -> list:
+        """Send one request upstream (the lock is held) and return its answer frames (several for the contact list)."""
+        while not self.responses.empty():
+            self.responses.get_nowait()       # a late answer to an earlier request must not be taken for this one
+        self.up_writer.write(_wire(b'<', payload))
+        try:
+            frame = await asyncio.wait_for(self.responses.get(), REQUEST_TIMEOUT)
+            frames = [frame]
+            if frame[0] == 2:                 # start of the contact list: everything up to its end
+                while frame[0] != 4:
+                    frame = await asyncio.wait_for(self.responses.get(), REQUEST_TIMEOUT)
+                    frames.append(frame)
+            return frames
+        except asyncio.TimeoutError:
+            return []
+
+    async def _read_upstream(self):
+        try:
+            while True:
+                frame = await _read_frame(self.up_reader, b'>')
+                if frame[0] < 0x80:
+                    self.responses.put_nowait(frame)
+                elif frame[0] == 0x83:        # messages waiting: we collect them ourselves
+                    self.wake_drain.set()
+                else:                         # any other push goes to every window
+                    for c in list(self.clients):
+                        c.send(frame)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+            log.error('lost the connection to meshcore-pi (%s)', e or 'closed')
+        self.stopping.set()
+
+    async def _drain_loop(self):
+        while True:
+            await self.wake_drain.wait()
+            self.wake_drain.clear()
+            async with self.lock:
+                while True:
+                    frames = await self._request(b'\x0a')                 # next message
+                    if frames and frames[0][0] in MSG_FRAMES:
+                        self._deliver(frames[0])
+                    else:
+                        break
+
+    def _chime(self, frame: bytes):
+        """A sound for a new message: private (two tones) or channel (one tone), by the /sound setting; none while a window is open."""
+        mode = sound_mode()
+        private = frame[0] in (7, 16)
+        if mode == 'off' or (mode == 'private' and not private):
+            return
+        txt_type = frame[11] if frame[0] == 16 else frame[8] if frame[0] == 7 else 0
+        now = time.time()
+        if self.clients:                     # a window is open: you are looking at it, so no chime
+            return
+        if txt_type != 0 or now - self.last_chime < 2.0 or self.no_sound:      # repeater replies and bursts stay quiet
+            return
+        self.last_chime = now
+
+        async def play():
+            try:
+                proc = await asyncio.create_subprocess_exec('aplay', '-q', *sound_device(), chime_file('private' if private else 'channel'),
+                                                            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                                                            stderr=asyncio.subprocess.DEVNULL)
+                await proc.wait()
+            except (OSError, ValueError) as e:
+                log.warning('no sound: %s', e)
+                self.no_sound = True
+        asyncio.create_task(play())
+
+    def _write_status(self):
+        try:
+            with open(STATUS_FILE + '.tmp', 'w') as f:
+                json.dump({'pid': os.getpid(), 'started': self.started, 'written': time.time(), 'clients': len(self.clients),
+                           'inbox': len(self.inbox)}, f)
+            os.replace(STATUS_FILE + '.tmp', STATUS_FILE)
+        except OSError:
+            pass
+
+    def _deliver(self, frame: bytes):
+        self._chime(frame)
+        if self.clients:
+            for c in list(self.clients):
+                c.queue.append(frame)
+                c.send(b'\x83')               # messages waiting
+        else:
+            self.inbox.append(frame)
+            self._save_inbox()
+
+    # ---- the windows
+    async def _on_client(self, reader, writer):
+        client = _Client(reader, writer)
+        self.clients.add(client)
+        log.info('client connected (%d now)', len(self.clients))
+        if self.inbox:                        # what came in while nobody was there
+            client.queue.extend(self.inbox)
+            self.inbox.clear()
+            self._save_inbox()
+            client.send(b'\x83')
+        try:
+            while True:
+                payload = await _read_frame(reader, b'<')
+                if payload[0] == 10:          # next message: from this window's own copy
+                    client.send(client.queue.popleft() if client.queue else b'\x0a')
+                    continue
+                async with self.lock:
+                    frames = await self._request(payload)
+                    for frame in frames:
+                        client.send(frame)
+                    if payload[0] == 12 and frames and frames[0][0] == 0:      # TX power set: remember it for the next start
+                        await asyncio.to_thread(persist_txpower, int.from_bytes(payload[1:5], 'little', signed=True))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            self.clients.discard(client)
+            writer.close()
+            if not self.clients:
+                if client.queue:              # the last window left with unread messages: keep them for the next one
+                    self.inbox.extendleft(reversed(client.queue))
+                    self._save_inbox()
+            log.info('client gone (%d left)', len(self.clients))
+
+    async def _housekeeping(self):
+        ticks = 0
+        while True:
+            await asyncio.sleep(2)
+            ticks += 1
+            self._write_status()
+            if ticks % 15 == 0:               # meshcore-pi drops a client that stays silent for 90 s
+                async with self.lock:
+                    frames = await self._request(b'\x14')                 # battery; also the check that the radio still answers
+                self.misses = 0 if frames else self.misses + 1
+                if self.misses:
+                    log.warning('the radio did not answer (%d/%d)', self.misses, MAX_MISSES)
+                if self.misses >= MAX_MISSES:
+                    log.error('the radio does not answer any more (Cap-LoRa taken off, or crashed?): stopping; '
+                              'systemd tries again, or run: %s check', APP)
+                    self.failed = True
+                    self.stopping.set()
+            if ticks % 15 == 7:
+                self.wake_drain.set()         # in case a "messages waiting" push got lost
+
+    async def run(self) -> int:
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0' if _network_on() else HOST, DAEMON_PORT))
+        except OSError:
+            log.error('port %d is in use: another daemon is running', DAEMON_PORT)
+            return 1
+        os.makedirs(HOME_DIR, exist_ok=True)
+        with open(DAEMON_PID, 'w') as f:
+            f.write(str(os.getpid()))
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, self.stopping.set)
+        tasks, server, rc = [], None, 0
+        try:
+            if self.radio:
+                await self.radio.start()
+            host, port = self.upstream or (HOST, PORT)
+            self.up_reader, self.up_writer = await asyncio.open_connection(host, port)
+            tasks.append(asyncio.create_task(self._read_upstream()))
+            async with self.lock:
+                hello = await self._request(b'\x01\x03      mprd')    # app start
+                if not hello or hello[0][0] != 5:
+                    raise RuntimeError('the radio did not answer')
+                await self._request(b'\x16\x03')                           # device query: protocol 3 (SNR with messages)
+            tasks += [asyncio.create_task(self._drain_loop()), asyncio.create_task(self._housekeeping())]
+            self.wake_drain.set()
+            self.sock.listen(8)               # until now the windows were refused
+            server = await asyncio.start_server(self._on_client, sock=self.sock)
+            if _network_on():
+                log.warning('radio ready on ALL interfaces, port %d: no password, anyone who can reach it can send as this node', DAEMON_PORT)
+            else:
+                log.info('radio ready on %s:%d', HOST, DAEMON_PORT)
+            await self.stopping.wait()
+        except Exception:
+            log.exception('radio daemon failed')
+            if self.radio:
+                log.error('is the Cap-LoRa attached? test the wiring with: %s check', APP)
+            rc = 1
+        finally:
+            for t in tasks:
+                t.cancel()
+            if server is not None:
+                server.close()
+            for c in list(self.clients):
+                c.writer.close()
+            if self.up_writer is not None:
+                self.up_writer.close()
+            if self.radio:
+                await self.radio.stop()
+            self.sock.close()
+            try:
+                os.remove(DAEMON_PID)
+            except OSError:
+                pass
+            log.info('radio daemon stopped')
+        return 1 if self.failed else rc
+
+
+def daemon_pid():
+    """pid of the running daemon, or None."""
+    try:
+        with open(DAEMON_PID) as f:
+            pid = int(f.read())
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            args = f.read().decode(errors='replace').split('\0')
+        return pid if 'daemon' in args else None
+    except (OSError, ValueError):
+        return None
+
+
+
+def _git(repo: str, *args, timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _repo_dir() -> str | None:
+    """The git checkout this script runs from, or None (a copied file)."""
+    d = os.path.dirname(os.path.realpath(__file__))
+    try:
+        return d if _git(d, 'rev-parse', '--is-inside-work-tree').stdout.strip() == 'true' else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def cmd_update(opts) -> int:
+    """update: fetch the newest version, fast-forward this checkout, re-pin meshcore-pi, and restart the
+    radio daemon when no client is connected. update --check only looks."""
+    repo = _repo_dir()
+    if repo is None:
+        print(f'{APP}: {os.path.realpath(__file__)} is not inside a git checkout; clone {UPDATE_REPO} to update it')
+        return 1
+    if opts.apply:                                    # second step, run by the new code after the merge
+        _link_commands()
+        if os.path.isdir(os.path.join(PI_DIR, '.git')):
+            pin_meshcore_pi()
+        pid = daemon_pid()
+        if pid is None:
+            print('the radio daemon is not running; the next start uses the new version')
+            return 0
+        try:
+            with open(STATUS_FILE) as f:
+                clients = json.load(f).get('clients', 0)
+        except (OSError, ValueError):
+            clients = 0
+        if clients:
+            print(f'the radio (pid {pid}) keeps the old code until it restarts: {clients} client(s) connected; '
+                  f'later: systemctl --user restart {SERVICE}')
+            return 0
+        r = _systemctl('restart', SERVICE, timeout=60)
+        print('radio restarted with the new version' if r and r.returncode == 0 else f'could not restart; run: systemctl --user restart {SERVICE}')
+        return 0 if r and r.returncode == 0 else 1
+    r = _git(repo, 'fetch', '-q', UPDATE_REPO, UPDATE_BRANCH, timeout=120)
+    if r.returncode:
+        print(f'{APP}: fetch failed: {r.stderr.strip() or "no network?"}')
+        return 1
+    local, remote = _git(repo, 'rev-parse', 'HEAD').stdout.strip(), _git(repo, 'rev-parse', 'FETCH_HEAD').stdout.strip()
+    if local == remote or _git(repo, 'merge-base', '--is-ancestor', remote, local).returncode == 0:
+        print(f'up to date ({local[:7]})' + ('' if local == remote else ', ahead of the published version'))
+        return 0
+    print('new:')
+    print(_git(repo, 'log', '--format=  %h %s', f'{local}..{remote}').stdout.rstrip())
+    if opts.check:
+        return 10
+    if _git(repo, 'status', '--porcelain', '--untracked-files=no').stdout.strip():
+        print(f'{APP}: there are local changes in {repo}; commit or stash them first (nothing was changed)')
+        return 1
+    r = _git(repo, 'merge', '--ff-only', remote)
+    if r.returncode:
+        print(f'{APP}: cannot fast-forward ({r.stderr.strip() or r.stdout.strip()}); update by hand in {repo}')
+        return 1
+    print(f'updated {local[:7]} -> {remote[:7]}', flush=True)
+    os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), 'update', '--apply'])       # continue with the new code
+
+
+# ======================================================================
+# command line
+# ======================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog=APP, usage=USAGE.split('\n', 1)[0].replace('usage: ', ''), description='Cardputer + Cap-LoRa as a MeshCore node',
+                                 epilog=f'start, stop, boot: systemctl --user start|stop|enable|disable|status {SERVICE}')
+    ap.add_argument('--version', action='version', version=f'{APP} {__version__}')
+    sub = ap.add_subparsers(dest='command', metavar='command', required=True)
+    sp = sub.add_parser('network', help='phone app over TCP, port 5001: network up | down')
+    sp.add_argument('mode', nargs='?', choices=['up', 'down'])
+    sp = sub.add_parser('sound', help='chime on new message: sound off | private | all | test')
+    sp.add_argument('mode', nargs='?', choices=list(SOUND_MODES) + ['test'])
+    sub.add_parser('check', help='wiring test, no airtime')
+    sub.add_parser('daemon', help=argparse.SUPPRESS)                    # what the service runs
+    sp = sub.add_parser('update', help='git pull, re-pin meshcore-pi')
+    sp.add_argument('--check', action='store_true', help='only look (exit 10 when there is something new)')
+    sp.add_argument('--apply', action='store_true', help=argparse.SUPPRESS)
+    sub.add_parser('install', help='set up this machine')                # parsed by install() itself
+    sub.add_parser('uninstall', help='remove what install made')
+    return ap
+
+
+def main():
+    opts = build_parser().parse_args()
+    command = opts.command
+    if command == 'sound':
+        if opts.mode == 'test':
+            err = play_chime_now('private')
+            sys.exit(f'{APP}: {err}' if err else 0)
+        if opts.mode:
+            set_setting('sound', opts.mode)
+        print(f'sound: {sound_mode()}')
+        sys.exit(0)
+    if command == 'network':
+        if opts.mode:
+            set_setting('network', opts.mode == 'up')
+            if daemon_pid():
+                print(f'applies after: systemctl --user restart {SERVICE}')
+        print(f'network: {"on" if _network_on() else "off"}'
+              + (f' (TCP port {DAEMON_PORT}, no password: trusted networks only)' if _network_on() else ''))
+        sys.exit(0)
+    if command == 'update':
+        sys.exit(cmd_update(opts))
+    if command == 'check':
+        sys.exit(check())
+    if command == 'daemon':
+        logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', datefmt='%H:%M:%S')
+        up = os.environ.get('MESHPUTER_RADIO_UPSTREAM')      # host:port of a companion to use instead of meshcore-pi (tests)
+        sys.exit(asyncio.run(Daemon((up.split(':')[0], int(up.split(':')[1])) if up else None).run()))
+
+
+if __name__ == '__main__':
+    main()
