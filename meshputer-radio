@@ -618,7 +618,7 @@ def _bootstrap():
 
 USAGE = f"""usage: {APP} COMMAND
 
-  network up|down                let the phone app connect over TCP on port 5001, or not
+  network up|down|on|off         let the phone app connect over TCP on port 5001, or not
   sound off|private|all|test     play a chime when a message arrives
   check                          test the radio wiring (sends nothing; stop the service first)
   install [--name NAME] [--key HEX] [--no-led] [--no-autostart] [-y]
@@ -1311,7 +1311,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--version', action='version', version=f'{APP} {__version__}')
     sub = ap.add_subparsers(dest='command', metavar='command', required=True)
     sp = sub.add_parser('network', help='let the phone app connect over TCP on port 5001, or not (restart the service to apply)')
-    sp.add_argument('mode', nargs='?', choices=['up', 'down'])
+    sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off'])
     sp = sub.add_parser('sound', help='play a chime when a message arrives: off, private, all or test')
     sp.add_argument('mode', nargs='?', choices=list(SOUND_MODES) + ['test'])
     sub.add_parser('check', help='test the radio wiring (sends nothing; stop the service first)')
@@ -1337,7 +1337,7 @@ def main():
         sys.exit(0)
     if command == 'network':
         if opts.mode:
-            set_setting('network', opts.mode == 'up')
+            set_setting('network', opts.mode in ('up', 'on'))
             if daemon_pid():
                 print(f'applies after: systemctl --user restart {SERVICE}')
         print(f'network: {"on" if _network_on() else "off"}'
