@@ -50,8 +50,9 @@ meshputer-radio update           # git pull, re-pin meshcore-pi, restart (--chec
 ```
 
 **Phone app, Bluetooth:** `meshputer-radio bluetooth up`, restart the service, then connect the MeshCore app over BLE to
-`MeshCore-<name>` and confirm the pairing prompt on the phone (no PIN). The phone then is this node. Anyone nearby can pair:
-use it where you trust everyone around. One phone at a time. Needs the `bluetooth` group (the default user has it).
+the node's name (`Cardputer` by default) and confirm the pairing prompt on the phone (no PIN). The phone then is this node. Anyone nearby can pair:
+use it where you trust everyone around. One phone at a time. The scan list shows at most 10 characters of the name,
+so name several Cardputers `Cardputer1`, `Cardputer2`, ... (`install --name`). Needs the `bluetooth` group (the default user has it).
 
 **Phone app, TCP:** `meshputer-radio network up`, restart the service, then connect the MeshCore Android app over TCP/WiFi to the
 Cardputer's IP (`hostname -I`), port 5001. The phone then is this node. No password: trusted networks only.

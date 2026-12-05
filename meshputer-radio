@@ -1112,7 +1112,7 @@ def _ble_interfaces(srv) -> dict:
 
         @dbus_property(access=R)
         def Includes(self) -> 'as':
-            return ['local-name']                 # the adapter's alias, MeshCore-<node name>
+            return ['local-name']                 # the adapter's alias: the node name
 
         @dbus_property(access=R)
         def MinInterval(self) -> 'u':
@@ -1190,7 +1190,7 @@ class BleServer:
             await adapter.set_alias(old[0])
             await adapter.set_powered(old[1])
         self.undo.append(restore)
-        name = 'MeshCore-' + _node_name()
+        name = _node_name()                           # the phone app lists it as it is; a longer name is cut in the advert
         await adapter.set_powered(True)
         await adapter.set_pairable(True)
         await adapter.set_discoverable_timeout(0)
@@ -1653,7 +1653,7 @@ def main():
             if daemon_pid():
                 print(f'applies after: systemctl --user restart {SERVICE}')
         print(f'bluetooth: {"on" if _bluetooth_on() else "off"}'
-              + (f' (shows up as MeshCore-{_node_name()}; pairing needs no PIN: only where you trust everyone nearby)' if _bluetooth_on() else ''))
+              + (f' (shows up as {_node_name()}; pairing needs no PIN: only where you trust everyone nearby)' if _bluetooth_on() else ''))
         sys.exit(0)
     if command == 'update':
         sys.exit(cmd_update(opts))
