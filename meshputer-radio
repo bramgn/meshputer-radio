@@ -49,10 +49,10 @@ PI_BRANCH = 'meshputer'
 PI_COMMIT = 'f02c053'       # the tested version (upstream dev 6e8f1ec + 8 fixes)
 UPDATE_REPO = 'https://github.com/bramgn/meshputer-radio.git'      # where `update` looks
 UPDATE_BRANCH = 'master'
-APT_PACKAGES = ['git', 'python3-venv']
+APT_PACKAGES = ['git', 'python3-venv', 'bluez']
 APT_LGPIO = ['python3-rpi-lgpio', 'python3-lgpio']       # Raspberry Pi OS / M5's image; Kali has no such packages
 APT_BUILD = ['swig', 'python3-dev', 'build-essential']   # so lgpio is built from source there
-PIP_PACKAGES = ['meshcore', 'pycryptodome', 'aiotools', 'pyserial_asyncio', 'typing-extensions', 'LoRaRF']
+PIP_PACKAGES = ['meshcore', 'pycryptodome', 'aiotools', 'pyserial_asyncio', 'typing-extensions', 'LoRaRF', 'dbus-fast']
 
 CONFIG_TEMPLATE = """\
 # meshcore-pi configuration for meshputer-radio (M5 CardputerZero + Cap-LoRa-1262)
@@ -622,6 +622,7 @@ def _bootstrap():
 USAGE = f"""usage: {APP} COMMAND
 
   network up|down|on|off         let the phone app connect over TCP on port 5001, or not
+  bluetooth up|down|on|off       let the phone app connect over Bluetooth, or not
   sound off|private|all|test     play a chime when a message arrives
   check                          test the radio wiring (sends nothing; stop the service first)
   install [--name NAME] [--key HEX] [--no-led] [--no-autostart] [-y]
@@ -882,7 +883,7 @@ STATUS_FILE = os.path.join(HOME_DIR, 'daemon.status')
 SOUND_DIR = os.path.join(HOME_DIR, 'sounds')
 
 
-SETTINGS_FILE = os.path.join(HOME_DIR, 'settings.json')       # network, sound
+SETTINGS_FILE = os.path.join(HOME_DIR, 'settings.json')       # network, bluetooth, sound
 
 
 def load_settings() -> dict:
@@ -973,6 +974,291 @@ class _Client:
             self.writer.close()
             return
         self.writer.write(_wire(b'>', payload))
+
+
+# ---- Bluetooth LE: the MeshCore phone app without wifi
+BLE_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e'      # Nordic UART, as the MeshCore companion firmware has it
+BLE_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'           # the phone writes here: one companion frame per write
+BLE_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'           # we notify here: one frame per notification
+BLE_ROOT = '/org/meshputer'
+BLE_SVC, BLE_TX_PATH, BLE_RX_PATH = BLE_ROOT + '/svc', BLE_ROOT + '/svc/tx', BLE_ROOT + '/svc/rx'
+BLE_ADV, BLE_AGENT = BLE_ROOT + '/adv', BLE_ROOT + '/agent'
+
+
+def _bluetooth_on() -> bool:
+    """Should the MeshCore phone app be able to connect over Bluetooth LE?"""
+    return bool(load_settings().get('bluetooth'))
+
+
+def _node_name() -> str:
+    try:
+        with open(PI_CONFIG) as f:
+            m = re.search(r'(?m)^name\s*=\s*"([^"]*)"', f.read())
+        return m.group(1) if m else 'node'
+    except OSError:
+        return 'node'
+
+
+def _ensure_dbus_fast() -> bool:
+    try:
+        __import__('dbus_fast')
+        return True
+    except ImportError:
+        print('installing dbus-fast ...')
+        return subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'dbus-fast']).returncode == 0
+
+
+def _ble_interfaces(srv) -> dict:
+    """The D-Bus objects BlueZ needs: a GATT service with two characteristics, an advertisement and a pairing agent.
+    (The annotations like 'ay' and 'a{sv}' are D-Bus type signatures, as dbus-fast wants them.)"""
+    from dbus_fast import Variant
+    from dbus_fast.constants import PropertyAccess
+    from dbus_fast.service import ServiceInterface, dbus_property, method
+    R = PropertyAccess.READ
+
+    class Objects(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.freedesktop.DBus.ObjectManager')
+
+        @method()
+        def GetManagedObjects(self) -> 'a{oa{sa{sv}}}':
+            def char(uuid, flags):
+                return {'org.bluez.GattCharacteristic1': {'UUID': Variant('s', uuid), 'Service': Variant('o', BLE_SVC),
+                                                          'Flags': Variant('as', flags)}}
+            return {BLE_SVC: {'org.bluez.GattService1': {'UUID': Variant('s', BLE_SERVICE), 'Primary': Variant('b', True)}},
+                    BLE_TX_PATH: char(BLE_TX, ['read', 'notify']),
+                    BLE_RX_PATH: char(BLE_RX, ['write', 'write-without-response'])}
+
+    class Service(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.bluez.GattService1')
+
+        @dbus_property(access=R)
+        def UUID(self) -> 's':
+            return BLE_SERVICE
+
+        @dbus_property(access=R)
+        def Primary(self) -> 'b':
+            return True
+
+    class Tx(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.bluez.GattCharacteristic1')
+            self.value = b''
+
+        @dbus_property(access=R)
+        def UUID(self) -> 's':
+            return BLE_TX
+
+        @dbus_property(access=R)
+        def Service(self) -> 'o':
+            return BLE_SVC
+
+        @dbus_property(access=R)
+        def Flags(self) -> 'as':
+            return ['read', 'notify']
+
+        @dbus_property(access=R)
+        def Value(self) -> 'ay':
+            return self.value
+
+        @method()
+        def ReadValue(self, options: 'a{sv}') -> 'ay':
+            return self.value
+
+        @method()
+        async def StartNotify(self):
+            await srv.subscribed()
+
+        @method()
+        async def StopNotify(self):
+            await srv.unsubscribed()
+
+        def notify(self, data: bytes):
+            self.value = data
+            self.emit_properties_changed({'Value': data})
+
+    class Rx(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.bluez.GattCharacteristic1')
+
+        @dbus_property(access=R)
+        def UUID(self) -> 's':
+            return BLE_RX
+
+        @dbus_property(access=R)
+        def Service(self) -> 'o':
+            return BLE_SVC
+
+        @dbus_property(access=R)
+        def Flags(self) -> 'as':
+            return ['write', 'write-without-response']
+
+        @method()
+        async def WriteValue(self, value: 'ay', options: 'a{sv}'):
+            await srv.on_write(bytes(value), {k: v.value for k, v in options.items()})
+
+    class Advert(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.bluez.LEAdvertisement1')
+
+        @dbus_property(access=R)
+        def Type(self) -> 's':
+            return 'peripheral'
+
+        @dbus_property(access=R)
+        def ServiceUUIDs(self) -> 'as':
+            return [BLE_SERVICE]
+
+        @dbus_property(access=R)
+        def Includes(self) -> 'as':
+            return ['local-name']                 # the adapter's alias, MeshCore-<node name>
+
+        @dbus_property(access=R)
+        def MinInterval(self) -> 'u':
+            return 100                            # ms; BlueZ's default of 1280 makes the phone give up
+
+        @dbus_property(access=R)
+        def MaxInterval(self) -> 'u':
+            return 150
+
+        @method()
+        def Release(self):
+            pass
+
+    class Agent(ServiceInterface):
+        """Pairing without a PIN ('just works'): the phone asks once, you confirm on the phone."""
+        def __init__(self):
+            super().__init__('org.bluez.Agent1')
+
+        @method()
+        def Release(self):
+            pass
+
+        @method()
+        def RequestAuthorization(self, device: 'o'):
+            log.info('pairing with %s', device)
+
+        @method()
+        def AuthorizeService(self, device: 'o', uuid: 's'):
+            pass
+
+        @method()
+        def RequestConfirmation(self, device: 'o', passkey: 'u'):
+            pass
+
+        @method()
+        def Cancel(self):
+            pass
+
+    return {BLE_ROOT: Objects(), BLE_SVC: Service(), BLE_TX_PATH: Tx(), BLE_RX_PATH: Rx(), BLE_ADV: Advert(), BLE_AGENT: Agent()}
+
+
+class BleServer:
+    """The companion protocol over Bluetooth LE (a BlueZ GATT server with the Nordic UART service), for the MeshCore phone app.
+    A phone that subscribes gets one connection to the daemon's own port, like any other window; one phone at a time."""
+
+    def __init__(self):
+        self.bus = self.tx = self.writer = self.task = None
+        self.device = None                    # D-Bus path of the phone that is writing
+        self.mtu = 23
+        self.lock = asyncio.Lock()
+        self.undo: list = []                  # what to put back on stop
+
+    async def start(self):
+        from dbus_fast import BusType, Message
+        from dbus_fast.aio import MessageBus
+        self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        objects = _ble_interfaces(self)
+        self.tx = objects[BLE_TX_PATH]
+        for path, iface in objects.items():
+            self.bus.export(path, iface)
+        proxy = self.bus.get_proxy_object('org.bluez', '/org/bluez/hci0', await self.bus.introspect('org.bluez', '/org/bluez/hci0'))
+        adapter = proxy.get_interface('org.bluez.Adapter1')
+        gatt, adverts = proxy.get_interface('org.bluez.GattManager1'), proxy.get_interface('org.bluez.LEAdvertisingManager1')
+        agents = self.bus.get_proxy_object('org.bluez', '/org/bluez', await self.bus.introspect('org.bluez', '/org/bluez')
+                                           ).get_interface('org.bluez.AgentManager1')
+        await self.bus.call(Message(destination='org.freedesktop.DBus', path='/org/freedesktop/DBus', interface='org.freedesktop.DBus',
+                                    member='AddMatch', signature='s',
+                                    body=["type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"]))
+        self.bus.add_message_handler(self._on_message)
+
+        old = (await adapter.get_alias(), await adapter.get_powered(), await adapter.get_discoverable())
+
+        async def restore():
+            await adapter.set_discoverable(old[2])
+            await adapter.set_alias(old[0])
+            await adapter.set_powered(old[1])
+        self.undo.append(restore)
+        name = 'MeshCore-' + _node_name()
+        await adapter.set_powered(True)
+        await adapter.set_pairable(True)
+        await adapter.set_discoverable_timeout(0)
+        await adapter.set_discoverable(True)          # the adapter must be connectable, or no phone can connect
+        await adapter.set_alias(name)
+        await agents.call_register_agent(BLE_AGENT, 'NoInputNoOutput')
+        self.undo.append(lambda: agents.call_unregister_agent(BLE_AGENT))
+        await agents.call_request_default_agent(BLE_AGENT)
+        await gatt.call_register_application(BLE_ROOT, {})
+        self.undo.append(lambda: gatt.call_unregister_application(BLE_ROOT))
+        await adverts.call_register_advertisement(BLE_ADV, {})
+        self.undo.append(lambda: adverts.call_unregister_advertisement(BLE_ADV))
+        log.info('Bluetooth LE: advertising as %s, pairing needs no PIN', name)
+
+    async def stop(self):
+        await self.unsubscribed()
+        for undo in reversed(self.undo):
+            try:
+                await undo()
+            except Exception as e:
+                log.debug('Bluetooth cleanup: %s', e)
+        if self.bus:
+            self.bus.disconnect()
+
+    # ---- one phone: a connection to the daemon's own port, for as long as it listens
+    async def subscribed(self):
+        async with self.lock:
+            await self._close()
+            reader, self.writer = await asyncio.open_connection(HOST, DAEMON_PORT)
+            self.task = asyncio.create_task(self._pump(reader))
+        log.info('phone connected over Bluetooth')
+
+    async def unsubscribed(self):
+        async with self.lock:
+            if self.writer:
+                log.info('phone gone (Bluetooth)')
+            await self._close()
+
+    async def _close(self):
+        if self.task and self.task is not asyncio.current_task():
+            self.task.cancel()
+        if self.writer:
+            self.writer.close()
+        self.task = self.writer = None
+
+    async def on_write(self, data: bytes, options: dict):
+        self.device = options.get('device', self.device)
+        self.mtu = options.get('mtu', self.mtu)
+        if self.writer is None:               # a write before the phone subscribed
+            await self.subscribed()
+        self.writer.write(_wire(b'<', data))
+
+    async def _pump(self, reader):
+        try:
+            while True:
+                frame = await _read_frame(reader, b'>')
+                if len(frame) > self.mtu - 3:
+                    log.warning('a frame of %d bytes does not fit the phone\'s MTU of %d', len(frame), self.mtu)
+                self.tx.notify(frame)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        await self.unsubscribed()
+
+    def _on_message(self, msg):
+        """The phone dropped off without unsubscribing: BlueZ reports Connected=False."""
+        if (msg.member == 'PropertiesChanged' and msg.path == self.device and msg.body and msg.body[0] == 'org.bluez.Device1'
+                and 'Connected' in msg.body[1] and not msg.body[1]['Connected'].value):
+            asyncio.get_running_loop().create_task(self.unsubscribed())
 
 
 def persist_txpower(dbm: int):
@@ -1182,7 +1468,7 @@ class Daemon:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.stopping.set)
-        tasks, server, rc = [], None, 0
+        tasks, server, ble, rc = [], None, None, 0
         try:
             if self.radio:
                 await self.radio.start()
@@ -1202,6 +1488,15 @@ class Daemon:
                 log.warning('radio ready on ALL interfaces, port %d: no password, anyone who can reach it can send as this node', DAEMON_PORT)
             else:
                 log.info('radio ready on %s:%d', HOST, DAEMON_PORT)
+            if _bluetooth_on():
+                ble = BleServer()
+                try:
+                    await ble.start()
+                except Exception as e:           # no Bluetooth must not take the radio down
+                    hint = " (is this user in the 'bluetooth' group?)" if 'AccessDenied' in repr(e) or 'Rejected' in repr(e) else ''
+                    log.warning('Bluetooth is not available: %s%s; run: %s bluetooth on', e, hint, APP)
+                    await ble.stop()
+                    ble = None
             await self.stopping.wait()
         except Exception:
             log.exception('radio daemon failed')
@@ -1209,6 +1504,8 @@ class Daemon:
                 log.error('is the Cap-LoRa attached? test the wiring with: %s check', APP)
             rc = 1
         finally:
+            if ble is not None:
+                await ble.stop()
             for t in tasks:
                 t.cancel()
             if server is not None:
@@ -1315,6 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest='command', metavar='command', required=True)
     sp = sub.add_parser('network', help='let the phone app connect over TCP on port 5001, or not (restart the service to apply)')
     sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off'])
+    sp = sub.add_parser('bluetooth', help='let the phone app connect over Bluetooth, or not (restart the service to apply)')
+    sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off'])
     sp = sub.add_parser('sound', help='play a chime when a message arrives: off, private, all or test')
     sp.add_argument('mode', nargs='?', choices=list(SOUND_MODES) + ['test'])
     sub.add_parser('check', help='test the radio wiring (sends nothing; stop the service first)')
@@ -1345,6 +1644,16 @@ def main():
                 print(f'applies after: systemctl --user restart {SERVICE}')
         print(f'network: {"on" if _network_on() else "off"}'
               + (f' (TCP port {DAEMON_PORT}, no password: trusted networks only)' if _network_on() else ''))
+        sys.exit(0)
+    if command == 'bluetooth':
+        if opts.mode:
+            if opts.mode in ('up', 'on') and not _ensure_dbus_fast():
+                sys.exit(f'{APP}: could not install dbus-fast')
+            set_setting('bluetooth', opts.mode in ('up', 'on'))
+            if daemon_pid():
+                print(f'applies after: systemctl --user restart {SERVICE}')
+        print(f'bluetooth: {"on" if _bluetooth_on() else "off"}'
+              + (f' (shows up as MeshCore-{_node_name()}; pairing needs no PIN: only where you trust everyone nearby)' if _bluetooth_on() else ''))
         sys.exit(0)
     if command == 'update':
         sys.exit(cmd_update(opts))
