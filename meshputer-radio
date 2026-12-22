@@ -46,7 +46,7 @@ PI_DIR = os.path.join(HOME_DIR, 'meshcore-pi')
 PI_CONFIG = os.path.join(HOME_DIR, 'config.toml')
 PI_REPO = 'https://github.com/bramgn/meshcore-pi'       # a fork of brianwiddas/meshcore-pi with our fixes as commits
 PI_BRANCH = 'meshputer'
-PI_COMMIT = 'f02c053'       # the tested version (upstream dev 6e8f1ec + 8 fixes)
+PI_COMMIT = 'd0d5d1c'       # the tested version (upstream dev 6e8f1ec + 9 fixes)
 UPDATE_REPO = 'https://github.com/bramgn/meshputer-radio.git'      # where `update` looks
 UPDATE_BRANCH = 'master'
 APT_PACKAGES = ['git', 'python3-venv', 'bluez']
@@ -622,7 +622,8 @@ def _bootstrap():
 USAGE = f"""usage: {APP} COMMAND
 
   network up|down|on|off         let the phone app connect over TCP on port 5001, or not
-  bluetooth up|down|on|off       let the phone app connect over Bluetooth, or not
+  bluetooth up|down|pair|forget  let the phone app connect over Bluetooth;
+                                 pair shows the PIN to type on the phone, forget removes a phone
   sound off|private|all|test     play a chime when a message arrives
   check                          test the radio wiring (sends nothing; stop the service first)
   install [--name NAME] [--key HEX] [--no-led] [--no-autostart] [-y]
@@ -854,6 +855,7 @@ class LocalRadio:
 DAEMON_PORT = int(os.environ.get('MESHPUTER_RADIO_PORT', '5001'))
 DAEMON_PID = os.path.join(HOME_DIR, 'daemon.pid')
 INBOX_FILE = os.path.join(HOME_DIR, 'inbox.json')
+MAX_TX_TIMEOUTS = 2                       # this many transmits in a row that never finished: the radio chip lost its set-up (hat knocked loose)
 MAX_MISSES = 3                             # this many unanswered battery requests in a row (about 2 minutes): the radio is gone
 REQUEST_TIMEOUT = 10.0                      # how long the radio gets to answer one request
 MSG_FRAMES = (7, 8, 16, 17)                 # a message, as an answer to "next message" (old and v3 formats)
@@ -983,6 +985,10 @@ BLE_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'           # we notify here: one 
 BLE_ROOT = '/org/meshputer'
 BLE_SVC, BLE_TX_PATH, BLE_RX_PATH = BLE_ROOT + '/svc', BLE_ROOT + '/svc/tx', BLE_ROOT + '/svc/rx'
 BLE_ADV, BLE_AGENT = BLE_ROOT + '/adv', BLE_ROOT + '/agent'
+# Like the firmware (ENC_MITM): only a phone that paired with the PIN may read or write. Without this, anyone in range could
+# connect and send as this node, PIN or no PIN.
+TX_FLAGS = ['read', 'notify', 'encrypt-authenticated-read', 'encrypt-authenticated-notify']
+RX_FLAGS = ['write', 'write-without-response', 'encrypt-authenticated-write']
 
 
 def _bluetooth_on() -> bool:
@@ -1008,6 +1014,155 @@ def _ensure_dbus_fast() -> bool:
         return subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'dbus-fast']).returncode == 0
 
 
+PAIRING_FILE = os.path.join(HOME_DIR, 'pairing.json')       # the last pairing event: what `bluetooth pair` shows
+
+
+def _write_pairing(state: str, pin: str = ''):
+    """state: pin (a phone is pairing: type this PIN on it), paired, failed."""
+    try:
+        os.makedirs(HOME_DIR, exist_ok=True)
+        fd = os.open(PAIRING_FILE + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'state': state, 'pin': pin, 'time': time.time()}, f)
+        os.replace(PAIRING_FILE + '.tmp', PAIRING_FILE)
+    except OSError as e:
+        log.warning('could not write %s: %s', PAIRING_FILE, e)
+
+
+def _read_pairing() -> dict:
+    try:
+        with open(PAIRING_FILE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _bluez(fn):
+    """Run `await fn(bus, objects)` against BlueZ (objects: everything it knows); None when Bluetooth cannot be reached."""
+    async def go():
+        from dbus_fast import BusType
+        from dbus_fast.aio import MessageBus
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        try:
+            root = bus.get_proxy_object('org.bluez', '/', await bus.introspect('org.bluez', '/'))
+            return await fn(bus, await root.get_interface('org.freedesktop.DBus.ObjectManager').call_get_managed_objects())
+        finally:
+            bus.disconnect()
+    try:
+        return asyncio.run(go())
+    except Exception as e:
+        log.debug('BlueZ: %s', e)
+        return None
+
+
+def _bt_known(objects) -> list:
+    """The devices BlueZ knows on the first adapter: (path, address, alias, paired)."""
+    out = []
+    for path, ifaces in objects.items():
+        d = ifaces.get('org.bluez.Device1')
+        if d and path.startswith('/org/bluez/hci0/'):
+            out.append((path, d['Address'].value, d['Alias'].value, bool(d['Paired'].value)))
+    return out
+
+
+async def _bt_list(bus, objects):
+    return _bt_known(objects)
+
+
+def _bt_pair() -> int:
+    """Wait for a phone to pair and show the PIN it has to type."""
+    if not _bluetooth_on():
+        print(f'bluetooth is off: run {APP} bluetooth on first')
+        return 1
+    if daemon_pid() is None:
+        print(f'the radio service is not running: systemctl --user start {SERVICE}')
+        return 1
+    print(f'Waiting for a phone. In the MeshCore app: scan, tap {_node_name()}, Pair. Ctrl-C stops.')
+    start, seen = time.time(), None
+    try:
+        while time.time() - start < 180:
+            st = _read_pairing()
+            key = (st.get('state'), st.get('pin'), st.get('time'))
+            if st.get('time', 0) >= start - 1 and key != seen:
+                seen = key
+                if st['state'] == 'pin':
+                    print(f'  PIN: {st["pin"]}   (type it on the phone; a new attempt makes a new PIN)')
+                elif st['state'] == 'paired':
+                    print('  paired')
+                    return 0
+                elif st['state'] == 'failed':
+                    print('  pairing failed; try again on the phone')
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print()
+        return 130
+    print('  no pairing within 3 minutes')
+    return 1
+
+
+def _bt_forget(target) -> int:
+    """Remove a paired phone from this side. The phone still has to forget the Cardputer on its own."""
+    async def run(bus, objects):
+        known = _bt_known(objects)
+        paired = [k for k in known if k[3]]
+        if target and target != 'all':
+            gone = [k for k in known if k[1].upper() == target.upper()]
+        elif not target and len(paired) > 1:
+            return 'several', paired
+        else:
+            gone = known                      # the one paired phone, plus leftovers of failed attempts
+        adapter = bus.get_proxy_object('org.bluez', '/org/bluez/hci0', await bus.introspect('org.bluez', '/org/bluez/hci0')
+                                       ).get_interface('org.bluez.Adapter1')
+        for path, *_ in gone:
+            await adapter.call_remove_device(path)
+        return 'done', gone
+    r = _bluez(run)
+    if r is None:
+        print(f'{APP}: cannot reach Bluetooth (is bluetoothd running, is this user in the bluetooth group?)')
+        return 1
+    state, devices = r
+    if state == 'several':
+        print(f'several phones are paired; say which: {APP} bluetooth forget ADDRESS (or: all)')
+        for _, addr, alias, _ in devices:
+            print(f'  {addr}  {alias}')
+        return 1
+    shown = [d for d in devices if d[3]]
+    if not shown:
+        print('no paired phone to forget')
+        return 0
+    for _, addr, alias, _ in shown:
+        print(f'forgot {alias} ({addr})')
+    print(f'also forget "{_node_name()}" in the phone\'s Bluetooth settings')
+    return 0
+
+
+def cmd_bluetooth(opts) -> int:
+    if opts.mode == 'pair':
+        return _bt_pair()
+    if opts.mode == 'forget':
+        return _bt_forget(opts.device)
+    if opts.mode:
+        on = opts.mode in ('up', 'on')
+        if on and not _ensure_dbus_fast():
+            print(f'{APP}: could not install dbus-fast')
+            return 1
+        set_setting('bluetooth', on)
+        if daemon_pid():
+            print('the radio service switches it within a few seconds')
+    if not _bluetooth_on():
+        print('bluetooth: off')
+        return 0
+    print(f'bluetooth: on (shows up as {_node_name()}; to pair a phone: {APP} bluetooth pair)')
+    for _, addr, alias, paired in _bluez(_bt_list) or []:
+        if paired:
+            print(f'paired: {alias} ({addr})')
+    st = _read_pairing()
+    if st.get('state') == 'pin' and time.time() - st.get('time', 0) < 120:
+        print(f'pairing PIN: {st["pin"]} ({int(time.time() - st["time"])} s ago)')
+    return 0
+
+
 def _ble_interfaces(srv) -> dict:
     """The D-Bus objects BlueZ needs: a GATT service with two characteristics, an advertisement and a pairing agent.
     (The annotations like 'ay' and 'a{sv}' are D-Bus type signatures, as dbus-fast wants them.)"""
@@ -1026,8 +1181,8 @@ def _ble_interfaces(srv) -> dict:
                 return {'org.bluez.GattCharacteristic1': {'UUID': Variant('s', uuid), 'Service': Variant('o', BLE_SVC),
                                                           'Flags': Variant('as', flags)}}
             return {BLE_SVC: {'org.bluez.GattService1': {'UUID': Variant('s', BLE_SERVICE), 'Primary': Variant('b', True)}},
-                    BLE_TX_PATH: char(BLE_TX, ['read', 'notify']),
-                    BLE_RX_PATH: char(BLE_RX, ['write', 'write-without-response'])}
+                    BLE_TX_PATH: char(BLE_TX, TX_FLAGS),
+                    BLE_RX_PATH: char(BLE_RX, RX_FLAGS)}
 
     class Service(ServiceInterface):
         def __init__(self):
@@ -1056,7 +1211,7 @@ def _ble_interfaces(srv) -> dict:
 
         @dbus_property(access=R)
         def Flags(self) -> 'as':
-            return ['read', 'notify']
+            return TX_FLAGS
 
         @dbus_property(access=R)
         def Value(self) -> 'ay':
@@ -1092,7 +1247,7 @@ def _ble_interfaces(srv) -> dict:
 
         @dbus_property(access=R)
         def Flags(self) -> 'as':
-            return ['write', 'write-without-response']
+            return RX_FLAGS
 
         @method()
         async def WriteValue(self, value: 'ay', options: 'a{sv}'):
@@ -1127,13 +1282,20 @@ def _ble_interfaces(srv) -> dict:
             pass
 
     class Agent(ServiceInterface):
-        """Pairing without a PIN ('just works'): the phone asks once, you confirm on the phone."""
+        """Pairing with a PIN the Cardputer shows (as the firmware does on a board with a screen): the kernel picks a random
+        6-digit PIN, the phone asks you to type it."""
         def __init__(self):
             super().__init__('org.bluez.Agent1')
 
         @method()
         def Release(self):
             pass
+
+        @method()
+        def DisplayPasskey(self, device: 'o', passkey: 'u', entered: 'q'):
+            if not entered:
+                _write_pairing('pin', '%06d' % passkey)
+                log.info('a phone is pairing: its PIN is shown by: %s bluetooth pair', APP)
 
         @method()
         def RequestAuthorization(self, device: 'o'):
@@ -1149,7 +1311,8 @@ def _ble_interfaces(srv) -> dict:
 
         @method()
         def Cancel(self):
-            pass
+            if _read_pairing().get('state') == 'pin':
+                _write_pairing('failed')
 
     return {BLE_ROOT: Objects(), BLE_SVC: Service(), BLE_TX_PATH: Tx(), BLE_RX_PATH: Rx(), BLE_ADV: Advert(), BLE_AGENT: Agent()}
 
@@ -1196,14 +1359,14 @@ class BleServer:
         await adapter.set_discoverable_timeout(0)
         await adapter.set_discoverable(True)          # the adapter must be connectable, or no phone can connect
         await adapter.set_alias(name)
-        await agents.call_register_agent(BLE_AGENT, 'NoInputNoOutput')
+        await agents.call_register_agent(BLE_AGENT, 'DisplayOnly')
         self.undo.append(lambda: agents.call_unregister_agent(BLE_AGENT))
         await agents.call_request_default_agent(BLE_AGENT)
         await gatt.call_register_application(BLE_ROOT, {})
         self.undo.append(lambda: gatt.call_unregister_application(BLE_ROOT))
         await adverts.call_register_advertisement(BLE_ADV, {})
         self.undo.append(lambda: adverts.call_unregister_advertisement(BLE_ADV))
-        log.info('Bluetooth LE: advertising as %s, pairing needs no PIN', name)
+        log.info('Bluetooth LE: advertising as %s', name)
 
     async def stop(self):
         await self.unsubscribed()
@@ -1255,9 +1418,13 @@ class BleServer:
         await self.unsubscribed()
 
     def _on_message(self, msg):
-        """The phone dropped off without unsubscribing: BlueZ reports Connected=False."""
-        if (msg.member == 'PropertiesChanged' and msg.path == self.device and msg.body and msg.body[0] == 'org.bluez.Device1'
-                and 'Connected' in msg.body[1] and not msg.body[1]['Connected'].value):
+        """BlueZ reports a phone that paired, or that dropped off without unsubscribing (Connected=False)."""
+        if msg.member != 'PropertiesChanged' or not msg.body or msg.body[0] != 'org.bluez.Device1':
+            return
+        props = msg.body[1]
+        if 'Paired' in props and props['Paired'].value:
+            _write_pairing('paired')
+        if msg.path == self.device and 'Connected' in props and not props['Connected'].value:
             asyncio.get_running_loop().create_task(self.unsubscribed())
 
 
@@ -1290,11 +1457,16 @@ class Daemon:
         self.stopping = asyncio.Event()
         self.up_reader = self.up_writer = None
         self.misses = 0                       # requests in a row the radio did not answer
+        self.tx_timeouts = 0                  # transmits in a row that never finished (see _watch_transmits)
+        self.pi_log_pos = None                # how far into meshcore.log we have read
         self.failed = False                   # stopping because the radio is gone: exit non-zero, so systemd tries again
         self.started = time.time()
         self.last_chime = 0.0
         self.no_sound = False
         self.sock = None
+        self.ble = None                       # the Bluetooth server, while it is switched on
+        self.ble_failed = False               # a start that failed is not retried until Bluetooth is switched off and on
+        self.ble_lock = asyncio.Lock()        # starting takes a moment: one start or stop at a time
 
     # ---- messages nobody has picked up yet, kept across a restart of the daemon
     @staticmethod
@@ -1434,12 +1606,74 @@ class Daemon:
                     self._save_inbox()
             log.info('client gone (%d left)', len(self.clients))
 
+    async def _sync_bluetooth(self):
+        """Start or stop Bluetooth when the setting changes: no restart, the radio and the other windows are left alone."""
+        async with self.ble_lock:
+            await self._sync_bluetooth_locked()
+
+    async def _sync_bluetooth_locked(self):
+        want = _bluetooth_on()
+        if want and self.ble is None and not self.ble_failed:
+            ble = BleServer()
+            try:
+                await ble.start()
+                self.ble = ble
+            except Exception as e:               # no Bluetooth must not take the radio down
+                hint = " (is this user in the 'bluetooth' group?)" if 'AccessDenied' in repr(e) or 'Rejected' in repr(e) else ''
+                log.warning('Bluetooth is not available: %s%s; switch it off and on again: %s bluetooth off|on', e, hint, APP)
+                self.ble_failed = True
+                try:
+                    await ble.stop()
+                except Exception as e2:
+                    log.debug('Bluetooth cleanup: %s', e2)
+        elif not want:
+            self.ble_failed = False
+            if self.ble is not None:
+                ble, self.ble = self.ble, None
+                try:
+                    await ble.stop()
+                except Exception as e:
+                    log.debug('Bluetooth stop: %s', e)
+                log.info('Bluetooth LE: off')
+
+    def _watch_transmits(self):
+        """meshcore-pi keeps answering the app when the Cap-LoRa was knocked loose and put back: the chip is then unconfigured and
+        every transmit ends in 'Transmit timed out'. Count those in its log; a few in a row and the radio is set up again."""
+        pi_log = os.path.join(HOME_DIR, 'meshcore.log')
+        try:
+            size = os.path.getsize(pi_log)
+            if self.pi_log_pos is None or size < self.pi_log_pos:
+                self.pi_log_pos = size
+                return
+            if size == self.pi_log_pos:
+                return
+            with open(pi_log, 'rb') as f:
+                f.seek(max(self.pi_log_pos, size - 1_000_000))
+                text = f.read(size - self.pi_log_pos if size - self.pi_log_pos < 1_000_000 else 1_000_000)
+            self.pi_log_pos = size
+        except OSError:
+            return
+        for line in text.splitlines():
+            if b'Transmit timed out' in line:
+                self.tx_timeouts += 1
+            elif b'STATUS_TX_DONE' in line:
+                self.tx_timeouts = 0
+        if self.tx_timeouts:
+            log.warning('a transmit did not finish (%d/%d)', self.tx_timeouts, MAX_TX_TIMEOUTS)
+        if self.tx_timeouts >= MAX_TX_TIMEOUTS:
+            log.error('transmits do not finish any more (Cap-LoRa knocked loose?): setting the radio up again')
+            self.failed = True
+            self.stopping.set()
+
     async def _housekeeping(self):
         ticks = 0
         while True:
             await asyncio.sleep(2)
             ticks += 1
             self._write_status()
+            if self.radio:
+                self._watch_transmits()
+            await self._sync_bluetooth()
             if ticks % 15 == 0:               # meshcore-pi drops a client that stays silent for 90 s
                 async with self.lock:
                     frames = await self._request(b'\x14')                 # battery; also the check that the radio still answers
@@ -1468,7 +1702,7 @@ class Daemon:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.stopping.set)
-        tasks, server, ble, rc = [], None, None, 0
+        tasks, server, rc = [], None, 0
         try:
             if self.radio:
                 await self.radio.start()
@@ -1488,15 +1722,7 @@ class Daemon:
                 log.warning('radio ready on ALL interfaces, port %d: no password, anyone who can reach it can send as this node', DAEMON_PORT)
             else:
                 log.info('radio ready on %s:%d', HOST, DAEMON_PORT)
-            if _bluetooth_on():
-                ble = BleServer()
-                try:
-                    await ble.start()
-                except Exception as e:           # no Bluetooth must not take the radio down
-                    hint = " (is this user in the 'bluetooth' group?)" if 'AccessDenied' in repr(e) or 'Rejected' in repr(e) else ''
-                    log.warning('Bluetooth is not available: %s%s; run: %s bluetooth on', e, hint, APP)
-                    await ble.stop()
-                    ble = None
+            await self._sync_bluetooth()
             await self.stopping.wait()
         except Exception:
             log.exception('radio daemon failed')
@@ -1504,8 +1730,8 @@ class Daemon:
                 log.error('is the Cap-LoRa attached? test the wiring with: %s check', APP)
             rc = 1
         finally:
-            if ble is not None:
-                await ble.stop()
+            if self.ble is not None:
+                await self.ble.stop()
             for t in tasks:
                 t.cancel()
             if server is not None:
@@ -1612,8 +1838,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest='command', metavar='command', required=True)
     sp = sub.add_parser('network', help='let the phone app connect over TCP on port 5001, or not (restart the service to apply)')
     sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off'])
-    sp = sub.add_parser('bluetooth', help='let the phone app connect over Bluetooth, or not (restart the service to apply)')
-    sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off'])
+    sp = sub.add_parser('bluetooth', help='let the phone app connect over Bluetooth; pair shows the PIN, forget removes a phone')
+    sp.add_argument('mode', nargs='?', choices=['up', 'down', 'on', 'off', 'pair', 'forget'])
+    sp.add_argument('device', nargs='?', help='with forget: the address of a phone, or all')
     sp = sub.add_parser('sound', help='play a chime when a message arrives: off, private, all or test')
     sp.add_argument('mode', nargs='?', choices=list(SOUND_MODES) + ['test'])
     sub.add_parser('check', help='test the radio wiring (sends nothing; stop the service first)')
@@ -1646,15 +1873,7 @@ def main():
               + (f' (TCP port {DAEMON_PORT}, no password: trusted networks only)' if _network_on() else ''))
         sys.exit(0)
     if command == 'bluetooth':
-        if opts.mode:
-            if opts.mode in ('up', 'on') and not _ensure_dbus_fast():
-                sys.exit(f'{APP}: could not install dbus-fast')
-            set_setting('bluetooth', opts.mode in ('up', 'on'))
-            if daemon_pid():
-                print(f'applies after: systemctl --user restart {SERVICE}')
-        print(f'bluetooth: {"on" if _bluetooth_on() else "off"}'
-              + (f' (shows up as {_node_name()}; pairing needs no PIN: only where you trust everyone nearby)' if _bluetooth_on() else ''))
-        sys.exit(0)
+        sys.exit(cmd_bluetooth(opts))
     if command == 'update':
         sys.exit(cmd_update(opts))
     if command == 'check':

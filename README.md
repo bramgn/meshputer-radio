@@ -32,7 +32,7 @@ The radio is a systemd user service:
 ```bash
 systemctl --user start meshputer-radio      # start
 systemctl --user stop meshputer-radio       # stop, radio off
-systemctl --user restart meshputer-radio    # after changing config.toml, or the network or bluetooth setting
+systemctl --user restart meshputer-radio    # after changing config.toml or the network setting
 systemctl --user status meshputer-radio
 systemctl --user enable meshputer-radio     # start at boot (install does this)
 systemctl --user disable meshputer-radio
@@ -43,16 +43,18 @@ The rest:
 
 ```bash
 meshputer-radio network up|down  # phone app over TCP, port 5001; then restart the service
-meshputer-radio bluetooth up|down # phone app over Bluetooth; then restart the service
+meshputer-radio bluetooth up|down|pair|forget  # phone app over Bluetooth, no restart needed
 meshputer-radio sound off|private|all|test
 meshputer-radio check            # wiring test; stop the service first
 meshputer-radio update           # git pull, re-pin meshcore-pi, restart (--check: only look)
 ```
 
-**Phone app, Bluetooth:** `meshputer-radio bluetooth up`, restart the service, then connect the MeshCore app over BLE to
-the node's name (`Cardputer` by default) and confirm the pairing prompt on the phone (no PIN). The phone then is this node. Anyone nearby can pair:
-use it where you trust everyone around. One phone at a time. The scan list shows at most 10 characters of the name,
-so name several Cardputers `Cardputer1`, `Cardputer2`, ... (`install --name`). Needs the `bluetooth` group (the default user has it).
+**Phone app, Bluetooth:** `meshputer-radio bluetooth up`, then `meshputer-radio bluetooth pair`. In the MeshCore app scan for
+the node's name (`Cardputer` by default), tap it and choose Pair: the PIN appears in the terminal, type it on the phone.
+`meshputer-radio bluetooth` shows the state and the paired phones; `bluetooth forget` removes a phone on this side
+(forget the Cardputer in the phone's Bluetooth settings too). The phone then is this node. One phone at a time. The scan list
+shows at most 10 characters of the name, so name several Cardputers `Cardputer1`, `Cardputer2`, ... (`install --name`).
+Needs the `bluetooth` group (the default user has it). If pairing fails, forget it on both sides and try again.
 
 **Phone app, TCP:** `meshputer-radio network up`, restart the service, then connect the MeshCore Android app over TCP/WiFi to the
 Cardputer's IP (`hostname -I`), port 5001. The phone then is this node. No password: trusted networks only.
