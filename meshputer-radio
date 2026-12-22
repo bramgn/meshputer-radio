@@ -1653,12 +1653,13 @@ class Daemon:
             self.pi_log_pos = size
         except OSError:
             return
+        before = self.tx_timeouts
         for line in text.splitlines():
             if b'Transmit timed out' in line:
                 self.tx_timeouts += 1
             elif b'STATUS_TX_DONE' in line:
                 self.tx_timeouts = 0
-        if self.tx_timeouts:
+        if self.tx_timeouts and self.tx_timeouts != before:
             log.warning('a transmit did not finish (%d/%d)', self.tx_timeouts, MAX_TX_TIMEOUTS)
         if self.tx_timeouts >= MAX_TX_TIMEOUTS:
             log.error('transmits do not finish any more (Cap-LoRa knocked loose?): setting the radio up again')
