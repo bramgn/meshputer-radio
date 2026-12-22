@@ -55,6 +55,8 @@ the node's name (`Cardputer` by default), tap it and choose Pair: the PIN appear
 (forget the Cardputer in the phone's Bluetooth settings too). The phone then is this node. One phone at a time. The scan list
 shows at most 10 characters of the name, so name several Cardputers `Cardputer1`, `Cardputer2`, ... (`install --name`).
 Needs the `bluetooth` group (the default user has it). If pairing fails, forget it on both sides and try again.
+Forgetting on one side only works too, but the app may first fail to connect by itself and Android then asks for a PIN: type the one
+`bluetooth pair` shows (a new attempt makes a new PIN, so use the latest).
 
 **Phone app, TCP:** `meshputer-radio network up`, restart the service, then connect the MeshCore Android app over TCP/WiFi to the
 Cardputer's IP (`hostname -I`), port 5001. The phone then is this node. No password: trusted networks only.
