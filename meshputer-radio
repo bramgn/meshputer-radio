@@ -672,7 +672,8 @@ def _set_5v(on: bool):
 
 
 CAP_I2C, CAP_EXPANDER = '/dev/i2c-1', 0x43       # the Cap LoRa-1262's PI4IOE5V6408 I/O expander
-CAP_MISSES = 5                                   # checks (2 s apart) without an answer before the Cap counts as taken off
+CAP_READS = 5                                    # reads, 0.3 s apart, that make up one check
+CAP_MISSES = 3                                   # silent checks in a row before the Cap counts as taken off
 
 
 def _expander_io(fd: int):
@@ -687,7 +688,8 @@ def _expander_io(fd: int):
 
 def cap_present() -> bool | None:
     """Does the Cap LoRa-1262's I/O expander answer? Only tells something while the 5V rail is on. None: cannot tell
-    (no I2C bus, or no permission). Nothing is sent and nothing on the chip is changed."""
+    (no I2C bus, or no permission). Single reads fail or return nonsense now and then with the Cap on, so it only counts
+    as silent when CAP_READS of them in a row do. Nothing is sent and nothing on the chip is changed."""
     import fcntl
     try:
         fd = os.open(CAP_I2C, os.O_RDWR)
@@ -698,10 +700,15 @@ def cap_present() -> bool | None:
             fcntl.ioctl(fd, 0x0703, CAP_EXPANDER)             # I2C_SLAVE
         except OSError:
             return None
-        try:
-            return _expander_io(fd)[0](0x01) >> 5 == 5        # manufacturer id of the PI4IOE5V6408
-        except OSError:
-            return False
+        for n in range(CAP_READS):
+            if n:
+                time.sleep(0.3)
+            try:
+                if _expander_io(fd)[0](0x01) >> 5 == 5:       # manufacturer id of the PI4IOE5V6408
+                    return True
+            except OSError:
+                pass
+        return False
     finally:
         os.close(fd)
 
@@ -820,24 +827,21 @@ class LocalRadio:
         self.reset = 0                    # checks in a row that found its expander reset
 
     def check_cap(self) -> bool:
-        """Look whether the Cap is still there. Its expander now and then does not answer for a second or two while nothing
-        is wrong, so only CAP_MISSES silent checks in a row count. True when the Cap has just come back."""
+        """Look whether the Cap is there. No answer from its expander is only reported (`present`, shown by the chat): it
+        is not proof enough to stop a radio. True when the radio must be set up again: the expander answers but has lost
+        our setting, so the Cap has been without power and its radio chip is blank."""
         found = cap_present()
         self.absent = self.absent + 1 if found is False else 0
         if found is False and self.absent < CAP_MISSES:
             return False
-        self.reset = self.reset + 1 if found and self.cap is not None and cap_was_reset() else 0
-        if self.reset >= 2:                  # taken off and put back between two checks
-            found = False
-        back = self.present is False and found is True
         if found != self.present:
             if found is False:
-                log.warning('no Cap-LoRa found (its expander at 0x%02x %s)', CAP_EXPANDER,
-                            'has been reset' if self.reset >= 2 else 'does not answer')
+                log.warning('no Cap-LoRa found (its expander at 0x%02x does not answer)', CAP_EXPANDER)
             elif self.present is False:
                 log.info('Cap-LoRa found again')
             self.present = found
-        return back
+        self.reset = self.reset + 1 if found and self.cap is not None and cap_was_reset() else 0
+        return self.reset >= 2
 
     async def start(self):
         # A start right after another radio was stopped can find the GPIO lines still claimed; meshcore-pi
@@ -1519,6 +1523,7 @@ class Daemon:
         self.responses: asyncio.Queue = asyncio.Queue()
         self.wake_drain = asyncio.Event()
         self.stopping = asyncio.Event()
+        self.setup_again = False              # the Cap was off and on: end this radio session and start the next
         self.quit = False                     # asked to stop (a signal); else `stopping` only ends this radio session
         self.up_reader = self.up_writer = None
         self.misses = 0                       # requests in a row the radio did not answer
@@ -1736,12 +1741,12 @@ class Daemon:
         while True:
             await asyncio.sleep(2)
             ticks += 1
-            if self.radio:
-                await asyncio.to_thread(self.radio.check_cap)
+            again = bool(self.radio) and await asyncio.to_thread(self.radio.check_cap)
             self._write_status()
-            if self.radio and self.radio.present is False:
-                log.warning('Cap-LoRa taken off: the radio stops until it is back')
-                self.stopping.set()       # not a failure: run() waits for the Cap and sets the radio up again
+            if again:
+                log.warning('the Cap-LoRa has been off: setting the radio up again')
+                self.setup_again = True   # not a failure: run() starts a new radio session in this process
+                self.stopping.set()
                 return
             if self.radio:
                 self._watch_transmits()
@@ -1780,7 +1785,9 @@ class Daemon:
                 await asyncio.wait_for(self.stopping.wait(), 2)
             except asyncio.TimeoutError:
                 pass
-            if not self.quit and await asyncio.to_thread(self.radio.check_cap):
+            if not self.quit:
+                await asyncio.to_thread(self.radio.check_cap)
+            if not self.quit and self.radio.present:
                 await asyncio.sleep(1)           # let it sit before the chip is set up
                 return
 
@@ -1794,6 +1801,7 @@ class Daemon:
             while not self.quit:
                 # a fresh start for everything that belongs to one radio session
                 self.stopping.clear()
+                self.setup_again = False
                 self.responses = asyncio.Queue()
                 self.up_reader = self.up_writer = None
                 self.misses = self.tx_timeouts = 0
@@ -1814,7 +1822,7 @@ class Daemon:
         return 1 if self.failed else rc
 
     async def _session(self) -> tuple[int, bool]:
-        """Run the radio until something ends it. Returns (exit status, start over: the Cap went away)."""
+        """Run the radio until something ends it. Returns (exit status, start over: the Cap was off)."""
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1850,7 +1858,7 @@ class Daemon:
                 log.info('radio ready on %s:%d', HOST, DAEMON_PORT)
             await self._sync_bluetooth()
             await self.stopping.wait()
-            cap_gone = bool(self.radio) and self.radio.present is False
+            cap_gone = self.setup_again
         except Exception:
             if self.radio:
                 _set_5v(True)                    # a failed start has switched it off; the Cap cannot answer without
