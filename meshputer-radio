@@ -684,6 +684,27 @@ def _expander_io(fd: int):
     return rd, wr
 
 
+def cap_present() -> bool | None:
+    """Does the Cap LoRa-1262's I/O expander answer? Only tells something while the 5V rail is on. None: cannot tell
+    (no I2C bus, or no permission). Nothing is sent and nothing on the chip is changed."""
+    import fcntl
+    try:
+        fd = os.open(CAP_I2C, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.ioctl(fd, 0x0703, CAP_EXPANDER)             # I2C_SLAVE
+        except OSError:
+            return None
+        try:
+            return _expander_io(fd)[0](0x01) >> 5 == 5        # manufacturer id of the PI4IOE5V6408
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
 def cap_antenna_on() -> dict | None:
     """Switch the Cap LoRa-1262's antenna switch on: pin P0 of its PI4IOE5V6408 expander must be an output driven high
     (M5Stack's own app does the same). meshcore-pi never touches the expander, and with P0 left as a pulled-down input the
@@ -776,6 +797,24 @@ class LocalRadio:
     def __init__(self):
         self.proc = None
         self.cap = None                   # the expander registers to restore (see cap_antenna_on)
+        self.present = None               # is the Cap there (see cap_present); the chat shows it
+        self.absent = 0                   # checks in a row without an answer
+
+    def check_cap(self) -> bool:
+        """Look whether the Cap is still there. Two silent checks in a row count: one can be a glitch on the bus.
+        True when it has just come back: its radio chip then has lost its settings."""
+        found = cap_present()
+        self.absent = self.absent + 1 if found is False else 0
+        if found is False and self.absent < 2:
+            return False
+        back = self.present is False and found is True
+        if found != self.present:
+            if found is False:
+                log.warning('no Cap-LoRa found (its expander at 0x%02x does not answer)', CAP_EXPANDER)
+            elif self.present is False:
+                log.info('Cap-LoRa found again')
+            self.present = found
+        return back
 
     async def start(self):
         # A start right after another radio was stopped can find the GPIO lines still claimed; meshcore-pi
@@ -798,6 +837,8 @@ class LocalRadio:
         _set_5v(True)
         await asyncio.sleep(0.2)
         self.cap = await asyncio.to_thread(cap_antenna_on)
+        self.absent = 1                   # the expander had its time: one look is enough here
+        await asyncio.to_thread(self.check_cap)
         try:
             with open(LOG_FILE, 'ab') as log:
                 self.proc = await asyncio.create_subprocess_exec(
@@ -1558,7 +1599,7 @@ class Daemon:
         try:
             with open(STATUS_FILE + '.tmp', 'w') as f:
                 json.dump({'pid': os.getpid(), 'started': self.started, 'written': time.time(), 'clients': len(self.clients),
-                           'inbox': len(self.inbox)}, f)
+                           'inbox': len(self.inbox), 'cap': self.radio.present if self.radio else None}, f)
             os.replace(STATUS_FILE + '.tmp', STATUS_FILE)
         except OSError:
             pass
@@ -1671,7 +1712,13 @@ class Daemon:
         while True:
             await asyncio.sleep(2)
             ticks += 1
+            back = bool(self.radio) and await asyncio.to_thread(self.radio.check_cap)
             self._write_status()
+            if back:
+                log.warning('Cap-LoRa put back: setting the radio up again')
+                self.failed = True        # exit non-zero: systemd starts us again, which sets the radio up
+                self.stopping.set()
+                return
             if self.radio:
                 self._watch_transmits()
             await self._sync_bluetooth()
@@ -1743,6 +1790,7 @@ class Daemon:
                 self.up_writer.close()
             if self.radio:
                 await self.radio.stop()
+                self._write_status()      # the chat can still say why: it keeps whether the Cap was there
             self.sock.close()
             try:
                 os.remove(DAEMON_PID)
