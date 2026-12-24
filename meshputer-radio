@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import collections
 import ctypes
+import glob
 import json
 import logging
 import math
@@ -923,6 +924,7 @@ class LocalRadio:
 DAEMON_PORT = int(os.environ.get('MESHPUTER_RADIO_PORT', '5001'))
 DAEMON_PID = os.path.join(HOME_DIR, 'daemon.pid')
 INBOX_FILE = os.path.join(HOME_DIR, 'inbox.json')
+POWER_SUPPLIES = '/sys/class/power_supply'
 MAX_TX_TIMEOUTS = 2                       # this many transmits in a row that never finished: the radio chip lost its set-up (hat knocked loose)
 MAX_MISSES = 3                             # this many unanswered battery requests in a row (about 2 minutes): the radio is gone
 REQUEST_TIMEOUT = 10.0                      # how long the radio gets to answer one request
@@ -1513,6 +1515,31 @@ def persist_txpower(dbm: int):
         log.warning('could not save the TX power: %s', e)
 
 
+def battery_millivolts() -> int | None:
+    """The voltage of this machine's battery (the CardputerZero's gauge), or None when there is none to read."""
+    for supply in sorted(glob.glob(os.path.join(POWER_SUPPLIES, '*'))):
+        try:
+            with open(os.path.join(supply, 'type')) as f:
+                if f.read().strip() != 'Battery':
+                    continue
+            with open(os.path.join(supply, 'voltage_now')) as f:
+                mv = int(f.read()) // 1000
+        except (OSError, ValueError):
+            continue
+        if 0 < mv < 0xffff:
+            return mv
+    return None
+
+
+def with_battery(frame: bytes) -> bytes:
+    """meshcore-pi does not read a battery and answers 65535 mV; put the real voltage in its place."""
+    if len(frame) >= 3 and frame[0] == 12 and frame[1:3] == b'\xff\xff':
+        mv = battery_millivolts()
+        if mv:
+            return frame[:1] + mv.to_bytes(2, 'little') + frame[3:]
+    return frame
+
+
 class Daemon:
     def __init__(self, upstream=None):
         self.upstream = upstream              # (host, port) of a companion to use as is (tests); else run meshcore-pi
@@ -1662,7 +1689,7 @@ class Daemon:
                 async with self.lock:
                     frames = await self._request(payload)
                     for frame in frames:
-                        client.send(frame)
+                        client.send(with_battery(frame) if payload[0] == 20 else frame)
                     if payload[0] == 12 and frames and frames[0][0] == 0:      # TX power set: remember it for the next start
                         await asyncio.to_thread(persist_txpower, int.from_bytes(payload[1:5], 'little', signed=True))
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
