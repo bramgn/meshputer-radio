@@ -82,7 +82,7 @@ the venv, contacts, `settings.json` and the logs.
 ## meshcore-pi
 
 `install` clones our fork [bramgn/meshcore-pi](https://github.com/bramgn/meshcore-pi) (branch `meshputer`) at a tested
-commit. It is upstream [brianwiddas/meshcore-pi](https://github.com/brianwiddas/meshcore-pi) (`dev`) plus eight small
+commit. It is upstream [brianwiddas/meshcore-pi](https://github.com/brianwiddas/meshcore-pi) (`dev`) plus a few small
 fixes, one commit each: multi-byte path hashes and the receive race, ACKs with extra bytes, TX power command, anonymous requests, binary
 requests (repeater status, telemetry), import contact, noise floor, transmit led (`txled = ""` in `config.toml`
 switches it off), and a lock between receive and transmit.
